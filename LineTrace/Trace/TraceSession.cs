@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace LineTrace.Trace;
 
@@ -40,6 +41,7 @@ public sealed class TraceSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int Push(string name, bool external, long residual, int line = 0, string? sourceFile = null)
     {
         var t0 = Stopwatch.GetTimestamp();
@@ -60,6 +62,7 @@ public sealed class TraceSession : IDisposable
         return frame;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void PopTo(int depth, long residual)
     {
         var t = Stopwatch.GetTimestamp();
@@ -79,6 +82,7 @@ public sealed class TraceSession : IDisposable
         _overheadTicks += Stopwatch.GetTimestamp() - t;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void PopExternal()
     {
         if (_current.IsExternal)
@@ -100,6 +104,7 @@ public sealed class TraceSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Residual Measure(bool lines)
     {
         const int Count = 1000;

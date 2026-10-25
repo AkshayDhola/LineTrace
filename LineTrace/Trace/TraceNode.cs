@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace LineTrace.Trace;
 
@@ -110,6 +111,7 @@ public sealed class TraceNode
         return (ticks, bytes);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal TraceNode GetOrAddChild(string name, bool external, int line, string? sourceFile)
     {
         foreach (var child in Nodes)

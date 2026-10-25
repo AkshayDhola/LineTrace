@@ -130,7 +130,8 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
 
     private void WrapMethodBody()
     {
-        var isVoid = method.MethodSig.RetType.ElementType == ElementType.Void;
+        // An init accessor returns "void modreq(IsExternalInit)". Remove the modifiers, else it is not seen as void.
+        var isVoid = method.MethodSig.RetType.RemoveModifiers().ElementType == ElementType.Void;
         var result = isVoid ? null : new Local(method.MethodSig.RetType, "$result");
         if (result is not null)
         {
