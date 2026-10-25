@@ -28,7 +28,10 @@ try
     foreach (var (path, lines) in targets)
     {
         // Load from memory so the file can be overwritten; the PDB is read from beside it for line numbers.
-        var module = ModuleDefMD.Load(File.ReadAllBytes(path), new ModuleCreationOptions { TryToLoadPdbFromDisk = false });
+        // The resolver finds referenced types in the assembly's folder. The PDB writer needs it for enum local constants.
+        var resolver = new AssemblyResolver();
+        resolver.PreSearchPaths.Add(Path.GetDirectoryName(path)!);
+        var module = ModuleDefMD.Load(File.ReadAllBytes(path), new ModuleCreationOptions(new ModuleContext(resolver)) { TryToLoadPdbFromDisk = false });
         var pdb = Path.ChangeExtension(path, ".pdb");
         if (File.Exists(pdb))
         {
