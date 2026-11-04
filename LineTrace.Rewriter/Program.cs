@@ -1,5 +1,6 @@
 using dnlib.DotNet;
 using dnlib.DotNet.Writer;
+using System.Runtime.InteropServices;
 using LineTrace.Rewriter;
 using LineTrace.Rewriter.Emit;
 
@@ -7,7 +8,7 @@ using LineTrace.Rewriter.Emit;
 // Patches each assembly in place. Calls between the listed assemblies are traced as methods, not as external calls.
 if (args.Length < 2)
 {
-    Console.Error.WriteLine("Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines] ...");
+    await Console.Error.WriteLineAsync("Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines] ...");
     return 2;
 }
 
@@ -29,13 +30,15 @@ try
     {
         // Load from memory so the file can be overwritten; the PDB is read from beside it for line numbers.
         // The resolver finds referenced types in the assembly's folder. The PDB writer needs it for enum local constants.
+        // The runtime folder covers framework enums of netstandard libraries (netstandard.dll is not in the app folder).
         var resolver = new AssemblyResolver();
         resolver.PreSearchPaths.Add(Path.GetDirectoryName(path)!);
-        var module = ModuleDefMD.Load(File.ReadAllBytes(path), new ModuleCreationOptions(new ModuleContext(resolver)) { TryToLoadPdbFromDisk = false });
+        resolver.PostSearchPaths.Add(RuntimeEnvironment.GetRuntimeDirectory());
+        var module = ModuleDefMD.Load(await File.ReadAllBytesAsync(path), new ModuleCreationOptions(new ModuleContext(resolver)) { TryToLoadPdbFromDisk = false });
         var pdb = Path.ChangeExtension(path, ".pdb");
         if (File.Exists(pdb))
         {
-            module.LoadPdb(File.ReadAllBytes(pdb));
+            module.LoadPdb(await File.ReadAllBytesAsync(pdb));
         }
 
         if (module.Find(ModuleRewriter.Marker, isReflectionName: false) is not null)
@@ -54,7 +57,7 @@ try
 }
 catch (RewriteException e)
 {
-    Console.Error.WriteLine($"error LT0001: {e.Message}");
+    await Console.Error.WriteLineAsync($"error LT0001: {e.Message}");
     return 1;
 }
 
