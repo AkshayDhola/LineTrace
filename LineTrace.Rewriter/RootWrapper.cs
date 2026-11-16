@@ -18,6 +18,7 @@ internal static class RootWrapper
         }
 
         var count = attribute.GetProperty("Iterations")?.Argument.Value is int value ? value : 1;
+        var deep = attribute.GetProperty("Deep")?.Argument.Value is true;
         if (count < 1)
         {
             throw new RewriteException($"{name}: [LineTrace] Iterations must be at least 1.");
@@ -65,6 +66,7 @@ internal static class RootWrapper
         var after = Instruction.Create(OpCodes.Nop);
 
         il.Add(Instruction.Create(OpCodes.Ldc_I4, count));
+        il.Add(Instruction.Create(deep ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
         il.Add(Instruction.Create(OpCodes.Call, startRoot));
         il.Add(Instruction.Create(OpCodes.Stloc, session));
         il.Add(tryStart);

@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using LineTrace.Report.Models;
 using LineTrace.Report.Helpers;
 using LineTrace.Trace;
 
@@ -7,64 +6,63 @@ namespace LineTrace.Report;
 
 internal static class HtmlReport
 {
+    private const double FoldShare = 1;  // calls under this % of the case are folded into "+ N more"
+
     public static void Write(string path, string title, List<TraceSession> sessions)
     {
-        List<List<MethodLines>> methods = [];
-        bool lineHooks = false;
-
+        var lineHooks = false;
+        double maxTime = 0, maxAlloc = 0;
         foreach (var session in sessions)
         {
-            var list = Methods(session.Root);
-            methods.Add(list);
-            lineHooks |= list.Count > 0;
+            lineHooks |= HasLines(session.Root);
+            maxTime = Math.Max(maxTime, session.Root.InclusiveNanoseconds / session.Iterations);
+            maxAlloc = Math.Max(maxAlloc, session.Root.InclusiveBytes / (double)session.Iterations);
         }
 
         using var w = new StreamWriter(path);
         w.Write(HtmlTemplate.Head);
         HtmlHelper.Text(w, title);
-        w.Write(HtmlTemplate.Side);
-        HtmlHelper.Name(w, title);
-        w.Write(HtmlTemplate.Run);
-        w.Write("<dt>Run</dt><dd>");
+        w.Write(HtmlTemplate.Body);
+        HtmlHelper.Text(w, title);
+        w.Write("</h1>\n<p class=\"meta\">");
         HtmlHelper.Value(w, DateTime.Now, "yyyy-MM-dd HH:mm");
-        w.Write("</dd><dt>Runtime</dt><dd>");
+        w.Write(" · ");
         HtmlHelper.Text(w, RuntimeInformation.FrameworkDescription);
-        w.Write("</dd><dt>OS</dt><dd>");
+        w.Write(" · ");
         HtmlHelper.Text(w, RuntimeInformation.OSDescription);
         w.Write(' ');
         HtmlHelper.Value(w, RuntimeInformation.ProcessArchitecture);
-        w.Write("</dd><dt>CPUs</dt><dd>");
+        w.Write(" · ");
         HtmlHelper.Value(w, Environment.ProcessorCount);
-        w.Write("</dd><dt>Mode</dt><dd>");
-        w.Write(lineHooks ? "Line hooks on" : "Method level");
-        w.Write("</dd>");
+        w.Write(" CPUs · ");
+        w.Write(lineHooks ? "line hooks" : "method level");
+        w.Write("</p>\n");
 
-        w.Write(HtmlTemplate.Nav);
+        w.Write(HtmlTemplate.CasesHead);
         for (var i = 0; i < sessions.Count; i++)
         {
-            w.Write("<a class=\"case\" href=\"#case-");
+            var root = sessions[i].Root;
+            double n = sessions[i].Iterations;
+            w.Write("<tr><td><a href=\"#case-");
             HtmlHelper.Value(w, i);
             w.Write("\">");
-            HtmlHelper.Name(w, CaseName(sessions[i]));
-            w.Write("</a><a class=\"section\" href=\"#case-");
-            HtmlHelper.Value(w, i);
-            w.Write("-tree\">Call tree</a>");
-            
-            if (methods[i].Count > 0)
-            {
-                w.Write("<a class=\"section\" href=\"#case-");
-                HtmlHelper.Value(w, i);
-                w.Write("-lines\">Line report</a>");
-            }
+            HtmlHelper.Text(w, CaseName(sessions[i]));
+            w.Write("</a></td><td>");
+            Bar(w, root.InclusiveNanoseconds / n, maxTime, null);
+            HtmlHelper.Time(w, root.InclusiveNanoseconds / n);
+            w.Write("</b></td><td>");
+            Bar(w, root.InclusiveBytes / n, maxAlloc, "a");
+            HtmlHelper.Bytes(w, root.InclusiveBytes / n);
+            w.Write("</b></td><td>");
+            HtmlHelper.Count(w, n);
+            w.Write("</td></tr>\n");
         }
 
-        w.Write(HtmlTemplate.Page);
-        HtmlHelper.Name(w, title);
         w.Write(HtmlTemplate.Notes);
         var sources = new Dictionary<string, string[]>();
         for (var i = 0; i < sessions.Count; i++)
         {
-            Case(w, i, sessions[i], methods[i], sources);
+            Case(w, i, sessions[i], sources);
         }
 
         w.Write(HtmlTemplate.End);
@@ -73,128 +71,244 @@ internal static class HtmlReport
     private static string CaseName(TraceSession session) =>
         session.Root.Nodes.Count > 0 ? session.Root.Nodes[0].Name : "trace";
 
-    private static void Case(TextWriter w, int index, TraceSession session, List<MethodLines> methods, Dictionary<string, string[]> sources)
+    private static void Case(TextWriter w, int index, TraceSession session, Dictionary<string, string[]> sources)
     {
         var root = session.Root;
-        double n = session.Iterations;
-        w.Write("<section class=\"case\" id=\"case-");
-        HtmlHelper.Value(w, index);
-        w.Write("\"><header class=\"case-head\"><h2>");
-        HtmlHelper.Name(w, CaseName(session));
-        w.Write("</h2><div class=\"tiles\"><div class=\"tile\"><small>Time per iteration</small><b>");
-        HtmlHelper.Time(w, root.InclusiveNanoseconds / n);
-        w.Write("</b></div><div class=\"tile\"><small>Allocated per iteration</small><b>");
-        HtmlHelper.Bytes(w, root.InclusiveBytes / n);
-        w.Write("</b></div><div class=\"tile\"><small>Iterations</small><b>");
-        HtmlHelper.Count(w, n);
-        w.Write("</b></div></div></header>");
+        var tree = new Tree(w, session.Iterations, root.InclusiveNanoseconds, sources);
+        MaxLine(root, ref tree.MaxSelf, ref tree.MaxSelfAlloc);
 
-        CardHead(w, index, "tree", "Call tree", "Time includes children · Self excludes them · Share = part of the total time");
+        w.Write("\n<section id=\"case-");
+        HtmlHelper.Value(w, index);
+        w.Write("\">\n<h2>");
+        HtmlHelper.Text(w, CaseName(session));
+        w.Write("</h2>\n<p class=\"meta\">");
+        HtmlHelper.Time(w, root.InclusiveNanoseconds / tree.N);
+        w.Write(" · ");
+        HtmlHelper.Bytes(w, root.InclusiveBytes / tree.N);
+        w.Write(" allocated · ");
+        HtmlHelper.Count(w, tree.N);
+        w.Write(tree.N == 1 ? " iteration" : " iterations");
+        w.Write("</p>\n");
+
         w.Write(HtmlTemplate.TreeHead);
-        Calls(w, root, 0, n, root.InclusiveNanoseconds);
-        w.Write("</div></details>");
-
-        if (methods.Count > 0)
-        {
-            CardHead(w, index, "lines", "Line report", "One block per method, hottest first · shading = share of the method's largest Self / Self alloc");
-            foreach (var method in methods)
-            {
-                Lines(w, method, n, sources);
-            }
-
-            w.Write("</details>");
-        }
-
-        w.Write("</section>");
+        Calls(tree, root.Nodes, 0, fold: false);
+        w.Write("</div>\n</section>\n");
     }
 
-    private static void CardHead(TextWriter w, int index, string id, string title, string hint)
+    private sealed class Tree(TextWriter w, double n, double total, Dictionary<string, string[]> sources)
     {
-        w.Write("<details class=\"card\" id=\"case-");
-        HtmlHelper.Value(w, index);
-        w.Write('-');
-        w.Write(id);
-        w.Write("\" open><summary class=\"card-head\"><span class=\"title\">");
-        w.Write(title);
-        w.Write("</span><span class=\"hint\">");
-        HtmlHelper.Text(w, hint);
-        w.Write("</span>");
-        w.Write(HtmlTemplate.Tools);
+        public readonly TextWriter W = w;
+        public readonly double N = n;
+        public readonly double Total = total;
+        public readonly Dictionary<string, string[]> Sources = sources;
+        public double MaxSelf;
+        public double MaxSelfAlloc;
+
+        public double Share(TraceNode node) => Total > 0 ? Math.Clamp(node.InclusiveNanoseconds / Total * 100, 0, 100) : 0;
+
+        public bool Shown(TraceNode node) => Share(node) >= FoldShare;
     }
 
-    private static void Calls(TextWriter w, TraceNode node, int depth, double n, double total)
+    // A traced method, then its executed lines (source order), then calls it made outside any line.
+    private static void Method(Tree t, TraceNode node, int depth)
     {
+        var lines = new List<TraceNode>();
+        var calls = new List<TraceNode>();
         foreach (var child in node.Nodes)
         {
-            if (child.Line == 0)
+            (child.Line > 0 ? lines : calls).Add(child);
+        }
+
+        Row(t.W, "m", depth);
+        HtmlHelper.Text(t.W, node.Name);
+        t.W.Write("</span>");
+        Cells(t, node, t.Share(node), heat: false);
+        t.W.Write("</p>\n");
+
+        if (lines.Count > 0)
+        {
+            lines.Sort((a, b) => a.Line.CompareTo(b.Line));
+            var source = Source(node.SourceFile, t.Sources);
+            var dedent = Dedent(source, lines);
+            foreach (var line in lines)
             {
-                Call(w, child, 0, depth, n, total);
+                Line(t, line, depth + 1, source, dedent);
+            }
+        }
+
+        // Only tiny calls and no lines: their cost is already in this row's Time.
+        if (lines.Count > 0 || calls.Exists(t.Shown))
+        {
+            Calls(t, calls, depth + 1, fold: true);
+        }
+    }
+
+    private static void Line(Tree t, TraceNode line, int depth, string[] source, int dedent)
+    {
+        Row(t.W, "l", depth);
+        t.W.Write("<i>");
+        HtmlHelper.Value(t.W, line.Line);
+        t.W.Write("</i>");
+        if (line.Line <= source.Length)
+        {
+            var text = source[line.Line - 1].AsSpan();
+            var indent = text.Length - text.TrimStart().Length;
+            HtmlHelper.Text(t.W, text[Math.Min(dedent, indent)..].TrimEnd());
+        }
+
+        t.W.Write("</span>");
+        Cells(t, line, t.Share(line), heat: true);
+        t.W.Write("</p>\n");
+
+        // Only tiny calls: their cost is already in the line's Time.
+        if (line.Nodes.Exists(t.Shown))
+        {
+            Calls(t, line.Nodes, depth + 1, fold: true);
+        }
+    }
+
+    // Calls hottest first; with fold on, the ones under FoldShare become one "+ N more" row.
+    private static void Calls(Tree t, List<TraceNode> nodes, int depth, bool fold)
+    {
+        var sorted = new List<TraceNode>(nodes);
+        sorted.Sort((a, b) => b.Ticks.CompareTo(a.Ticks));
+        int folded = 0;
+        double time = 0, bytes = 0;
+        foreach (var node in sorted)
+        {
+            if (fold && !t.Shown(node))
+            {
+                folded++;
+                time += node.InclusiveNanoseconds;
+                bytes += node.InclusiveBytes;
                 continue;
             }
 
-            foreach (var call in child.Nodes)
+            if (!node.IsExternal)
             {
-                Call(w, call, child.Line, depth, n, total);
+                Method(t, node, depth);
+                continue;
             }
-        }
-    }
 
-    private static void Call(TextWriter w, TraceNode node, int line, int depth, double n, double total)
-    {
-        var share = total > 0 ? Math.Clamp(node.InclusiveNanoseconds / total * 100, 0, 100) : 0;
-        var leaf = !HasCalls(node);
-        w.Write(leaf ? "<div class=\"row\">" : share >= 10 ? "<details open><summary class=\"row\">" : "<details><summary class=\"row\">");
-
-        w.Write("<span class=\"name\" style=\"--d:");
-        HtmlHelper.Value(w, depth);
-        w.Write("\" title=\"");
-        HtmlHelper.Text(w, node.Name);
-        w.Write("\">");
-        HtmlHelper.Name(w, node.Name);
-        if (line > 0)
-        {
-            w.Write("<span class=\"at\"> :");
-            HtmlHelper.Value(w, line);
-            w.Write("</span>");
+            Row(t.W, "x", depth);
+            HtmlHelper.Text(t.W, node.Name);
+            t.W.Write("<em>external</em></span>");
+            Cells(t, node, t.Share(node), heat: false);
+            t.W.Write("</p>\n");
         }
 
-        if (node.IsExternal)
+        if (folded == 0)
         {
-            w.Write("<span class=\"tag\">external</span>");
-        }
-
-        w.Write("</span><span class=\"share\"><span class=\"track\"><span class=\"bar\" style=\"--w:");
-        HtmlHelper.Value(w, share, "0.###");
-        w.Write("%\"></span></span>");
-        HtmlHelper.Value(w, share, "0.0");
-        w.Write("%</span><span>");
-        HtmlHelper.Count(w, node.Calls / n);
-        w.Write("</span><span>");
-        HtmlHelper.Time(w, node.InclusiveNanoseconds / n);
-        w.Write("</span><span>");
-        HtmlHelper.Time(w, node.ExclusiveNanoseconds / n);
-        w.Write("</span><span>");
-        HtmlHelper.Bytes(w, node.InclusiveBytes / n);
-        w.Write("</span><span>");
-        HtmlHelper.Bytes(w, node.ExclusiveBytes / n);
-        w.Write("</span>");
-
-        if (leaf)
-        {
-            w.Write("</div>");
             return;
         }
 
-        w.Write("</summary>");
-        Calls(w, node, depth + 1, n, total);
-        w.Write("</details>");
+        Row(t.W, "f", depth);
+        t.W.Write("+ ");
+        HtmlHelper.Value(t.W, folded);
+        t.W.Write(" more &lt; 1%</span>");
+        var share = t.Total > 0 ? Math.Clamp(time / t.Total * 100, 0, 100) : 0;
+        t.W.Write("<b>");
+        HtmlHelper.Value(t.W, share, "0.0");
+        t.W.Write("%</b><span></span><span>");
+        HtmlHelper.Time(t.W, time / t.N);
+        t.W.Write("</span><span></span><span>");
+        HtmlHelper.Bytes(t.W, bytes / t.N);
+        t.W.Write("</span><span></span></p>\n");
     }
 
-    private static bool HasCalls(TraceNode node)
+    // Opens a row and its first, indented cell; the caller writes the name and closes the span.
+    private static void Row(TextWriter w, string kind, int depth)
+    {
+        w.Write("<p class=\"");
+        w.Write(kind);
+        w.Write("\">");
+        Name(w, depth);
+    }
+
+    private static void Name(TextWriter w, int depth)
+    {
+        if (depth == 0)
+        {
+            w.Write("<span>");
+            return;
+        }
+
+        w.Write("<span style=\"--d:");
+        HtmlHelper.Value(w, depth);
+        w.Write("\">");
+    }
+
+    private static void Cells(Tree t, TraceNode node, double share, bool heat)
+    {
+        var w = t.W;
+        if (share < 0.5)
+        {
+            w.Write("<b>"); // nothing to draw
+        }
+        else
+        {
+            Bar(w, share, 100, null);
+        }
+
+        HtmlHelper.Value(w, share, "0.0");
+        w.Write("%</b><span>");
+        HtmlHelper.Count(w, node.Calls / t.N);
+        w.Write("</span><span>");
+        HtmlHelper.Time(w, node.InclusiveNanoseconds / t.N);
+        w.Write("</span>");
+        Heat(w, heat ? node.ExclusiveNanoseconds : 0, t.MaxSelf);
+        HtmlHelper.Time(w, node.ExclusiveNanoseconds / t.N);
+        w.Write("</span><span>");
+        HtmlHelper.Bytes(w, node.InclusiveBytes / t.N);
+        w.Write("</span>");
+        Heat(w, heat ? node.ExclusiveBytes : 0, t.MaxSelfAlloc);
+        HtmlHelper.Bytes(w, node.ExclusiveBytes / t.N);
+        w.Write("</span>");
+    }
+
+    // Opens a <b> whose bottom meter is value / max wide; the caller writes the label and closes it.
+    private static void Bar(TextWriter w, double value, double max, string? kind)
+    {
+        var width = max > 0 ? Math.Clamp(value / max * 100, 0, 100) : 0;
+        w.Write(kind is null ? "<b style=\"--w:" : "<b class=\"a\" style=\"--w:");
+        HtmlHelper.Value(w, width, "0");
+        w.Write("%\">");
+    }
+
+    // Opens a cell, shaded by value / max when there is anything to shade.
+    private static void Heat(TextWriter w, double value, double max)
+    {
+        var heat = max > 0 ? Math.Clamp(value / max, 0, 1) : 0;
+        if (heat < 0.005)
+        {
+            w.Write("<span>");
+            return;
+        }
+
+        w.Write("<span style=\"--h:");
+        HtmlHelper.Value(w, heat, "0.##");
+        w.Write("\">");
+    }
+
+    private static void MaxLine(TraceNode node, ref double maxSelf, ref double maxSelfAlloc)
     {
         foreach (var child in node.Nodes)
         {
-            if (child.Line == 0 || child.Nodes.Count > 0)
+            if (child.Line > 0)
+            {
+                maxSelf = Math.Max(maxSelf, child.ExclusiveNanoseconds);
+                maxSelfAlloc = Math.Max(maxSelfAlloc, child.ExclusiveBytes);
+            }
+
+            MaxLine(child, ref maxSelf, ref maxSelfAlloc);
+        }
+    }
+
+    private static bool HasLines(TraceNode node)
+    {
+        foreach (var child in node.Nodes)
+        {
+            if (child.Line > 0 || HasLines(child))
             {
                 return true;
             }
@@ -203,128 +317,28 @@ internal static class HtmlReport
         return false;
     }
 
-    private static List<MethodLines> Methods(TraceNode root)
+    // Common indent of the executed lines, so nested code keeps its relative indent.
+    private static int Dedent(string[] source, List<TraceNode> lines)
     {
-        var byName = new Dictionary<string, MethodLines>();
-        Collect(root, byName);
-        var methods = new List<MethodLines>(byName.Values);
-        methods.Sort((a, b) => b.Time.CompareTo(a.Time));
-        return methods;
-    }
-
-    private static void Collect(TraceNode node, Dictionary<string, MethodLines> byName)
-    {
-        MethodLines? method = null;
-        foreach (var child in node.Nodes)
+        var dedent = int.MaxValue;
+        foreach (var line in lines)
         {
-            if (child.Line > 0)
+            if (line.Line > source.Length)
             {
-                if (method is null)
-                {
-                    if (!byName.TryGetValue(node.Name, out method))
-                    {
-                        byName[node.Name] = method = new MethodLines(node.Name, node.SourceFile);
-                    }
-
-                    method.Calls += node.Calls;
-                    method.Time += node.InclusiveNanoseconds;
-                    method.Self += node.ExclusiveNanoseconds;
-                    method.Alloc += node.InclusiveBytes;
-                }
-
-                ref var row = ref CollectionsMarshal.GetValueRefOrAddDefault(method.Rows, child.Line, out _);
-                row.Hits += child.Calls;
-                row.Time += child.InclusiveNanoseconds;
-                row.Self += child.ExclusiveNanoseconds;
-                row.Alloc += child.InclusiveBytes;
-                row.SelfAlloc += child.ExclusiveBytes;
+                continue;
             }
 
-            Collect(child, byName);
-        }
-    }
-
-    private static void Lines(TextWriter w, MethodLines method, double n, Dictionary<string, string[]> sources)
-    {
-        int first = int.MaxValue, last = 0;
-        double maxSelf = 0, maxAlloc = 0;
-        foreach (var (line, row) in method.Rows)
-        {
-            first = Math.Min(first, line);
-            last = Math.Max(last, line);
-            maxSelf = Math.Max(maxSelf, row.Self);
-            maxAlloc = Math.Max(maxAlloc, row.SelfAlloc);
-        }
-
-        var source = Source(method.File, sources);
-        var dedent = int.MaxValue;
-        for (var line = first; line <= last && line <= source.Length; line++)
-        {
-            var text = source[line - 1];
-            var indent = text.Length - text.AsSpan().TrimStart().Length;
-            if (indent < text.Length)
+            // The closing brace sits one level out from the body, so it does not count.
+            var text = source[line.Line - 1];
+            var trimmed = text.AsSpan().TrimStart();
+            var indent = text.Length - trimmed.Length;
+            if (indent < text.Length && trimmed[0] != '}')
             {
                 dedent = Math.Min(dedent, indent);
             }
         }
 
-        w.Write("<details class=\"method\"><summary><b>");
-        HtmlHelper.Name(w, method.Name);
-        w.Write("</b><span class=\"hint\">calls ");
-        HtmlHelper.Count(w, method.Calls / n);
-        w.Write(" · time ");
-        HtmlHelper.Time(w, method.Time / n);
-        w.Write(" · self ");
-        HtmlHelper.Time(w, method.Self / n);
-        w.Write(" · alloc ");
-        HtmlHelper.Bytes(w, method.Alloc / n);
-        w.Write(" · <span title=\"");
-        HtmlHelper.Text(w, method.File);
-        w.Write("\">");
-        HtmlHelper.Text(w, Path.GetFileName(method.File.AsSpan()));
-        w.Write("</span>");
-        w.Write(HtmlTemplate.LineHead);
-
-        for (var line = first; line <= last; line++)
-        {
-            w.Write("<tr><td class=\"num at\">");
-            HtmlHelper.Value(w, line);
-            w.Write("</td>");
-            if (method.Rows.TryGetValue(line, out var row))
-            {
-                w.Write("<td class=\"num\">");
-                HtmlHelper.Count(w, row.Hits / n);
-                w.Write("</td><td class=\"num\">");
-                HtmlHelper.Time(w, row.Time / n);
-                w.Write("</td><td class=\"num heat time\" style=\"--h:");
-                HtmlHelper.Value(w, Heat(row.Self, maxSelf), "0.###");
-                w.Write("\">");
-                HtmlHelper.Time(w, row.Self / n);
-                w.Write("</td><td class=\"num\">");
-                HtmlHelper.Bytes(w, row.Alloc / n);
-                w.Write("</td><td class=\"num heat alloc\" style=\"--h:");
-                HtmlHelper.Value(w, Heat(row.SelfAlloc, maxAlloc), "0.###");
-                w.Write("\">");
-                HtmlHelper.Bytes(w, row.SelfAlloc / n);
-                w.Write("</td>");
-            }
-            else
-            {
-                // Never ran: a blank line or a brace between executed lines.
-                w.Write("<td class=\"num\"></td><td class=\"num\"></td><td class=\"num\"></td><td class=\"num\"></td><td class=\"num\"></td>");
-            }
-
-            w.Write("<td class=\"src\"><code>");
-            if (line <= source.Length)
-            {
-                var text = source[line - 1].AsSpan();
-                HtmlHelper.Text(w, (text.Length > dedent ? text[dedent..] : text).TrimEnd());
-            }
-
-            w.Write("</code></td></tr>");
-        }
-
-        w.Write("</tbody></table></details>");
+        return dedent == int.MaxValue ? 0 : dedent;
     }
 
     private static string[] Source(string? file, Dictionary<string, string[]> sources)
@@ -347,6 +361,4 @@ internal static class HtmlReport
 
         return lines;
     }
-
-    private static double Heat(double value, double max) => max > 0 ? Math.Clamp(value / max, 0, 1) : 0;
 }

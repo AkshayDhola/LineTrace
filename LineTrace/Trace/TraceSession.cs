@@ -14,15 +14,24 @@ public sealed class TraceSession : IDisposable
     private const int Closed = -1;
     private int _owner;
 
+    // Hook overhead is kept in fixed point (1/1024 tick), like the residuals: a hook's uncounted cost is a fraction
+    // of a tick (1 ns on Linux, 100 ns on Windows), and rounding it per hook adds up to milliseconds in hot loops.
+    internal const int Shift = 10;
     private TraceNode _current;
     private int _depth;
-    private long _overheadTicks;
+    private long _overheadScaled;
     private long _overheadBytes;
 
-    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual, bool shared = false)
+    // Without Deep, code from the solution's other projects is one external node: the frame of that node while
+    // code inside it runs, else -1. Every hook is a no-op meanwhile, so that code runs at close to full speed.
+    internal readonly bool Deep;
+    internal int SuppressFrame = -1;
+
+    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual, bool shared = false, bool deep = true)
     {
         (HookResidual, LineResidual) = residual;
         Shared = shared;
+        Deep = deep;
         Iterations = iterations;
         Measured = measured;
         Root = _current = new TraceNode("<root>", isExternal: false, parent: null);
@@ -31,6 +40,7 @@ public sealed class TraceSession : IDisposable
     public TraceNode Root { get; }
     public int Iterations { get; }
     internal bool Measured { get; }
+    internal bool Suppressed => SuppressFrame >= 0;
 
     public void Dispose()
     {
@@ -108,40 +118,78 @@ public sealed class TraceSession : IDisposable
     {
         var t0 = Stopwatch.GetTimestamp();
         var b0 = GC.GetAllocatedBytesForCurrentThread();
+        var frame = _depth;
+        Open(_current.GetOrAddChild(name, external, line, sourceFile), t0, b0, residual);
+        return frame;
+    }
 
-        var node = _current.GetOrAddChild(name, external, line, sourceFile);
+    /// <summary>
+    /// Moves from the line running in the method at <paramref name="depth"/> - 1 to <paramref name="line"/>.
+    /// The same as PopTo then Push, with one clock reading instead of two.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void SwitchLine(int depth, int line)
+    {
+        var t0 = Stopwatch.GetTimestamp();
+        var b0 = GC.GetAllocatedBytesForCurrentThread();
+        var method = Close(depth, t0, b0, LineResidual.Exit);
+        Open(method.GetOrAddChild("", external: false, line, sourceFile: null), t0, b0, LineResidual.Enter);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Open(TraceNode node, long t0, long b0, long residual)
+    {
+        // A node seen for the first time was just allocated by the tracer; anything else allocates nothing.
+        var b1 = node.Calls == 0 ? GC.GetAllocatedBytesForCurrentThread() : b0;
         node.Calls++;
         _current = node;
-        var frame = _depth++;
+        _depth++;
 
-        var b1 = GC.GetAllocatedBytesForCurrentThread();
         var t1 = Stopwatch.GetTimestamp();
-        _overheadBytes += b1 - b0;
-        _overheadTicks += t1 - t0 + residual;
+        var overheadBytes = _overheadBytes += b1 - b0;
+        var overhead = _overheadScaled += ((t1 - t0) << Shift) + residual;
 
-        node.StartBytes = b1 - _overheadBytes;
-        node.StartTicks = t1 - _overheadTicks;
-        return frame;
+        node.StartBytes = b1 - overheadBytes;
+        node.StartTicks = t1 - (overhead >> Shift);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void PopTo(int depth, long residual)
     {
         var t = Stopwatch.GetTimestamp();
-        var b = GC.GetAllocatedBytesForCurrentThread();
+        _current = Close(depth, t, GC.GetAllocatedBytesForCurrentThread(), residual);
+        _overheadScaled += (Stopwatch.GetTimestamp() - t) << Shift;
+    }
 
+    /// <summary>
+    /// Closes the nodes above <paramref name="depth"/> and returns the node left on top. The caller stores it in
+    /// _current (or opens a child of it), so the field is written once rather than once per closed node.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private TraceNode Close(int depth, long t, long b, long residual)
+    {
         // Charged once: every node popped here (and every ancestor) contains the same hook call.
-        _overheadTicks += residual;
-        while (_depth > depth)
+        var ticks = t - ((_overheadScaled += residual) >> Shift);
+        var bytes = b - _overheadBytes;
+        var node = _current;
+        var current = _depth;
+        while (current > depth)
         {
-            var node = _current;
-            node.Ticks += t - _overheadTicks - node.StartTicks;
-            node.Bytes += b - _overheadBytes - node.StartBytes;
-            _current = node.Parent!;
-            _depth--;
+            node.Ticks += ticks - node.StartTicks;
+            node.Bytes += bytes - node.StartBytes;
+            node = node.Parent!;
+            current--;
         }
 
-        _overheadTicks += Stopwatch.GetTimestamp() - t;
+        _depth = current;
+
+        // Popping the external node that stands in for non-deep code ends the suppression, also on unwinding.
+        if (SuppressFrame >= current)
+        {
+            SuppressFrame = -1;
+        }
+
+        return node;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -176,14 +224,15 @@ public sealed class TraceSession : IDisposable
         long bestParent = long.MaxValue, bestSelf = long.MaxValue;
         for (var batch = 0; batch < 20; batch++)
         {
-            var self0 = parentNode.Nodes.Count > 0 ? parentNode.Nodes[0].Ticks : 0;
-            var overhead0 = session._overheadTicks;
+            var self0 = ChildTicks(parentNode);
+            var overhead0 = session._overheadScaled;
             var t0 = Stopwatch.GetTimestamp();
             for (var i = 0; i < Count; i++)
             {
                 if (lines)
                 {
-                    TraceHooks.Line(frame, 1);
+                    // Two lines in turn, as code moves from line to line: that is the lookup path real code takes.
+                    TraceHooks.Line(frame, 1 + (i & 1));
                 }
                 else
                 {
@@ -191,13 +240,26 @@ public sealed class TraceSession : IDisposable
                 }
             }
 
-            var parent = Stopwatch.GetTimestamp() - t0 - (session._overheadTicks - overhead0);
+            // Without residuals, the overhead is whole ticks.
+            var parent = Stopwatch.GetTimestamp() - t0 - ((session._overheadScaled - overhead0) >> Shift);
             session.PopTo(frame + 1, 0);
             bestParent = Math.Min(bestParent, parent);
-            bestSelf = Math.Min(bestSelf, parentNode.Nodes[0].Ticks - self0);
+            bestSelf = Math.Min(bestSelf, ChildTicks(parentNode) - self0);
         }
 
-        var exit = Math.Max(0, bestSelf / Count);
-        return new Residual(Math.Max(0, bestParent / Count - exit), exit);
+        // Fixed point, like _overheadScaled: per-hook costs are fractions of a tick.
+        var exit = Math.Max(0, (bestSelf << Shift) / Count);
+        return new Residual(Math.Max(0, (bestParent << Shift) / Count - exit), exit);
+    }
+
+    private static long ChildTicks(TraceNode node)
+    {
+        long ticks = 0;
+        foreach (var child in node.Nodes)
+        {
+            ticks += child.Ticks;
+        }
+
+        return ticks;
     }
 }

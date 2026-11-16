@@ -12,9 +12,30 @@ public static class TraceHooks
     public static int Enter(string name, string? sourceFile)
     {
         var session = GetActiveSession();
-        return session is null || (session.Shared && !session.TryAcquire())
+        return session is null || session.Suppressed || (session.Shared && !session.TryAcquire())
             ? -1
             : session.Push(name, external: false, session.HookResidual.Enter, sourceFile: sourceFile);
+    }
+
+    /// <summary>
+    /// Enter for methods of the solution's other projects. A Deep session traces them like the app's own code;
+    /// otherwise the whole call is one external node and nothing inside it is recorded.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static int EnterDeep(string name, string? sourceFile)
+    {
+        var session = GetActiveSession();
+        if (session is null || session.Suppressed || (session.Shared && !session.TryAcquire()))
+        {
+            return -1;
+        }
+
+        if (session.Deep)
+        {
+            return session.Push(name, external: false, session.HookResidual.Enter, sourceFile: sourceFile);
+        }
+
+        return session.SuppressFrame = session.Push(name, external: true, session.HookResidual.Enter);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -43,17 +64,16 @@ public static class TraceHooks
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Line(int frame, int line)
     {
-        if (frame >= 0 && GetActiveSession() is { } session)
+        if (frame >= 0 && GetActiveSession() is { Suppressed: false } session)
         {
-            session.PopTo(frame + 1, session.LineResidual.Exit);
-            session.Push("", external: false, session.LineResidual.Enter, line);
+            session.SwitchLine(frame + 1, line);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void EnterExternal(string name)
     {
-        if (GetActiveSession() is { } session && (!session.Shared || session.IsOwner))
+        if (GetActiveSession() is { Suppressed: false } session && (!session.Shared || session.IsOwner))
         {
             session.Push(name, external: true, session.HookResidual.Enter);
         }
@@ -62,20 +82,22 @@ public static class TraceHooks
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void ExitExternal()
     {
-        if (GetActiveSession() is { } session && (!session.Shared || session.IsOwner))
+        // While suppressed the current node is the stand-in external node, which only its Exit may pop.
+        if (GetActiveSession() is { Suppressed: false } session && (!session.Shared || session.IsOwner))
         {
             session.PopExternal();
         }
     }
 
     /// <summary>
-    /// Gets the currently active trace session, checking AsyncLocal first (for async methods),
-    /// then falling back to ThreadStatic (for synchronous methods).
+    /// Gets the currently active trace session: the async one (AsyncLocal) while any async session runs,
+    /// else the synchronous one (ThreadStatic).
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static TraceSession? GetActiveSession() => Tracer.AsyncCurrent.Value ?? Tracer.Current;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TraceSession? GetActiveSession() =>
+        Tracer.AsyncSessions > 0 ? Tracer.AsyncCurrent.Value ?? Tracer.Current : Tracer.Current;
 
-    public static TraceSession StartRoot(int iterations) => Tracer.Start(iterations, measured: true);
+    public static TraceSession StartRoot(int iterations, bool deep) => Tracer.Start(iterations, measured: true, deep);
 
     public static void StopRoot(TraceSession session)
     {
@@ -86,12 +108,12 @@ public static class TraceHooks
         }
     }
 
-    public static TraceSession StartRootAsync(int iterations) => Tracer.StartAsync(iterations, measured: true);
+    public static TraceSession StartRootAsync(int iterations, bool deep) => Tracer.StartAsync(iterations, measured: true, deep);
 
     public static void StopRootAsync(TraceSession session)
     {
         session.Dispose();
-        Tracer.AsyncCurrent.Value = null;
+        Tracer.StopAsync();
         if (session.Measured)
         {
             Tracer.LastSession = session;
