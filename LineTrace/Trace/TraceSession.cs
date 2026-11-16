@@ -8,14 +8,21 @@ public sealed class TraceSession : IDisposable
     internal readonly Residual HookResidual;
     internal readonly Residual LineResidual;
 
+    // An async session flows to every thread its continuations run on. Only one thread records into it at a time:
+    // the owner, from its first Enter until it is back at depth 0. Other threads are not traced meanwhile.
+    internal readonly bool Shared;
+    private const int Closed = -1;
+    private int _owner;
+
     private TraceNode _current;
     private int _depth;
     private long _overheadTicks;
     private long _overheadBytes;
 
-    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual)
+    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual, bool shared = false)
     {
         (HookResidual, LineResidual) = residual;
+        Shared = shared;
         Iterations = iterations;
         Measured = measured;
         Root = _current = new TraceNode("<root>", isExternal: false, parent: null);
@@ -32,6 +39,11 @@ public sealed class TraceSession : IDisposable
             Tracer.Current = null;
         }
 
+        if (Shared)
+        {
+            Close();
+        }
+
         Root.Ticks = 0;
         Root.Bytes = 0;
         foreach (var node in Root.Nodes)
@@ -39,6 +51,56 @@ public sealed class TraceSession : IDisposable
             Root.Ticks += node.Ticks;
             Root.Bytes += node.Bytes;
         }
+    }
+
+    internal bool IsOwner => Volatile.Read(ref _owner) == Environment.CurrentManagedThreadId;
+
+    /// <summary>Makes the calling thread the owner of a shared session, so it may push at depth 0.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool TryAcquire()
+    {
+        var me = Environment.CurrentManagedThreadId;
+        return Volatile.Read(ref _owner) == me || WaitForOwner(me);
+    }
+
+    /// <summary>Called by the owner when it is back at depth 0. A closed session stays closed.</summary>
+    internal void Release() => Interlocked.CompareExchange(ref _owner, 0, Environment.CurrentManagedThreadId);
+
+    private bool WaitForOwner(int me)
+    {
+        // Wait briefly: after an await, a continuation can start on another thread while the owner is still
+        // returning up its stack. Longer than that, the work really runs in parallel and is not traced.
+        // SpinWait backs off to yielding, so waiting threads do not slow the owner's measurements by much.
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 1000;
+        var spin = new SpinWait();
+        while (true)
+        {
+            var owner = Interlocked.CompareExchange(ref _owner, me, 0);
+            if (owner == 0)
+            {
+                return true;
+            }
+
+            if (owner == Closed || Stopwatch.GetTimestamp() > deadline)
+            {
+                return false;
+            }
+
+            spin.SpinOnce();
+        }
+    }
+
+    private void Close()
+    {
+        // Work left running after the root finished (fire-and-forget) must not change the tree while it is reported.
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10;
+        var spin = new SpinWait();
+        while (Interlocked.CompareExchange(ref _owner, Closed, 0) is not (0 or Closed) && Stopwatch.GetTimestamp() < deadline)
+        {
+            spin.SpinOnce();
+        }
+
+        Volatile.Write(ref _owner, Closed);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

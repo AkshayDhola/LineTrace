@@ -11,17 +11,22 @@ public static class TraceHooks
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int Enter(string name, string? sourceFile)
     {
-        var session = Tracer.Current;
-        return session is null ? -1 : session.Push(name, external: false, session.HookResidual.Enter, sourceFile: sourceFile);
+        var session = GetActiveSession();
+        return session is null || (session.Shared && !session.TryAcquire())
+            ? -1
+            : session.Push(name, external: false, session.HookResidual.Enter, sourceFile: sourceFile);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Exit(int frame)
     {
-        if (frame >= 0)
+        if (frame >= 0 && GetActiveSession() is { } session)
         {
-            var session = Tracer.Current;
-            session?.PopTo(frame, session.HookResidual.Exit);
+            session.PopTo(frame, session.HookResidual.Exit);
+            if (frame == 0 && session.Shared)
+            {
+                session.Release();
+            }
         }
     }
 
@@ -30,7 +35,7 @@ public static class TraceHooks
     {
         if (frame >= 0)
         {
-            var session = Tracer.Current;
+            var session = GetActiveSession();
             session?.PopTo(frame + 1, session.HookResidual.Exit);
         }
     }
@@ -38,7 +43,7 @@ public static class TraceHooks
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Line(int frame, int line)
     {
-        if (frame >= 0 && Tracer.Current is { } session)
+        if (frame >= 0 && GetActiveSession() is { } session)
         {
             session.PopTo(frame + 1, session.LineResidual.Exit);
             session.Push("", external: false, session.LineResidual.Enter, line);
@@ -48,21 +53,45 @@ public static class TraceHooks
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void EnterExternal(string name)
     {
-        var session = Tracer.Current;
-        session?.Push(name, external: true, session.HookResidual.Enter);
+        if (GetActiveSession() is { } session && (!session.Shared || session.IsOwner))
+        {
+            session.Push(name, external: true, session.HookResidual.Enter);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void ExitExternal()
     {
-        Tracer.Current?.PopExternal();
+        if (GetActiveSession() is { } session && (!session.Shared || session.IsOwner))
+        {
+            session.PopExternal();
+        }
     }
+
+    /// <summary>
+    /// Gets the currently active trace session, checking AsyncLocal first (for async methods),
+    /// then falling back to ThreadStatic (for synchronous methods).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static TraceSession? GetActiveSession() => Tracer.AsyncCurrent.Value ?? Tracer.Current;
 
     public static TraceSession StartRoot(int iterations) => Tracer.Start(iterations, measured: true);
 
     public static void StopRoot(TraceSession session)
     {
         session.Dispose();
+        if (session.Measured)
+        {
+            Tracer.LastSession = session;
+        }
+    }
+
+    public static TraceSession StartRootAsync(int iterations) => Tracer.StartAsync(iterations, measured: true);
+
+    public static void StopRootAsync(TraceSession session)
+    {
+        session.Dispose();
+        Tracer.AsyncCurrent.Value = null;
         if (session.Measured)
         {
             Tracer.LastSession = session;

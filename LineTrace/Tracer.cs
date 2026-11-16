@@ -21,4 +21,21 @@ public static class Tracer
 
         return Current = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate());
     }
+
+    /// <summary>
+    /// Starts a trace session that flows to the threads the root's continuations run on (through AsyncLocal).
+    /// </summary>
+    internal static TraceSession StartAsync(int iterations, bool measured)
+    {
+        if (AsyncCurrent.Value is not null)
+        {
+            throw new InvalidOperationException("A trace session is already running in this async context.");
+        }
+
+        var session = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate(), shared: true);
+        AsyncCurrent.Value = session;
+        return session;
+    }
+
+    internal static AsyncLocal<TraceSession?> AsyncCurrent = new();
 }

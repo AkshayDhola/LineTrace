@@ -12,6 +12,8 @@ internal sealed class Hooks
     public IMethod ExitExternal { get; }
     public IMethod StartRoot { get; }
     public IMethod StopRoot { get; }
+    public IMethod StartRootAsync { get; }
+    public IMethod StopRootAsync { get; }
     
     public Hooks(ModuleDef module, TypeDef hooks)
     {
@@ -24,5 +26,7 @@ internal sealed class Hooks
         ExitExternal = Import("ExitExternal");
         StartRoot = Import("StartRoot");
         StopRoot = Import("StopRoot");
+        StartRootAsync = Import("StartRootAsync");
+        StopRootAsync = Import("StopRootAsync");
     }
 }
