@@ -8,6 +8,12 @@ internal static class NodeNameHelper
 {
     public static string Of(MethodDef method)
     {
+        // An async method's code lives in its state machine's MoveNext; show it under the method's own name.
+        if (AsyncKickoff(method) is { } kickoff)
+        {
+            return Of(kickoff);
+        }
+
         var type = TypeName(method.DeclaringType);
         if (method.IsConstructor)
         {
@@ -24,6 +30,26 @@ internal static class NodeNameHelper
         var tick = type.IndexOf('`');
         type = tick < 0 ? type : type[..tick];
         return code == Code.Newobj ? $"new {type}" : $"{type}.{target.Name}";
+    }
+
+    private static MethodDef? AsyncKickoff(MethodDef method)
+    {
+        if (method.Name != "MoveNext" || method.DeclaringType.DeclaringType is not { } outer)
+        {
+            return null;
+        }
+
+        foreach (var candidate in outer.Methods)
+        {
+            if (candidate.CustomAttributes.Find("System.Runtime.CompilerServices.AsyncStateMachineAttribute") is { } attribute
+                && attribute.ConstructorArguments is [{ Value: TypeSig stateMachine }]
+                && stateMachine.TryGetTypeDef() == method.DeclaringType)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     private static string MethodName(string name)

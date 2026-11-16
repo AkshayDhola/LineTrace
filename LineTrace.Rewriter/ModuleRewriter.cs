@@ -13,14 +13,16 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
     {
         foreach (var type in new List<TypeDef>(module.GetTypes()))
         {
-            if (IsAsyncStateMachine(type))
-            {
-                continue;
-            }
-
             foreach (var method in new List<MethodDef>(type.Methods))
             {
                 if (!method.HasBody || Has(method, Code.Jmp) || IsTrivialAccessor(method))
+                {
+                    continue;
+                }
+
+                // Skip the compiler-generated async state machine mover methods themselves;
+                // the original async method will be wrapped instead.
+                if (IsAsyncStateMachine(type) && method.Name.String.StartsWith("<"))
                 {
                     continue;
                 }
@@ -29,7 +31,7 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
                 {
                     RootWrapper.Wrap(method, attribute, this, hooks);
                 }
-                else
+                else if (!IsAsyncStateMachineMethod(method))
                 {
                     Instrument(method, NodeNameHelper.Of(method));
                 }
@@ -56,6 +58,11 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
         }
 
         return false;
+    }
+
+    private static bool IsAsyncStateMachineMethod(MethodDef method)
+    {
+        return method.CustomAttributes.Find("System.Runtime.CompilerServices.AsyncStateMachineAttribute") is not null;
     }
 
     private static bool Has(MethodDef method, Code code)
