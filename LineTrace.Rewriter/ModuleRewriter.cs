@@ -5,7 +5,8 @@ using LineTrace.Rewriter.Helpers;
 
 namespace LineTrace.Rewriter;
 
-internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, HashSet<string> userAssemblies)
+// A referenced project (deep) is entered through EnterDeep, so a session without Deep sees it as one external call.
+internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, bool deep, HashSet<string> userAssemblies)
 {
     public const string Marker = "<LineTracePatched>";
 
@@ -13,16 +14,17 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
     {
         foreach (var type in new List<TypeDef>(module.GetTypes()))
         {
+            var isStateMachine = IsAsyncStateMachine(type);
             foreach (var method in new List<MethodDef>(type.Methods))
             {
-                if (!method.HasBody || Has(method, Code.Jmp) || IsTrivialAccessor(method))
+                if (!method.HasBody || Has(method, Code.Jmp) || IsTrivialAccessor(method) || (deep && IsSmall(method)))
                 {
                     continue;
                 }
 
                 // Skip the compiler-generated async state machine mover methods themselves;
                 // the original async method will be wrapped instead.
-                if (IsAsyncStateMachine(type) && method.Name.String.StartsWith("<"))
+                if (isStateMachine && method.Name.String.StartsWith("<"))
                 {
                     continue;
                 }
@@ -45,7 +47,35 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
     }
 
     public void Instrument(MethodDef method, string displayName) =>
-        new MethodRewriter(method, displayName, hooks, lines, userAssemblies).Run();
+        new MethodRewriter(method, displayName, hooks, deep, lines, userAssemblies).Run();
+
+    /// <summary>
+    /// A small method without a loop: a forwarder, constructor or helper that may run millions of times. In a
+    /// referenced project it is left as is, so the JIT can still inline it; its time counts in its caller.
+    /// </summary>
+    private static bool IsSmall(MethodDef method)
+    {
+        const int MaxSize = 32; // IL bytes
+        var instructions = method.Body.Instructions;
+        var size = 0;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var instruction = instructions[i];
+            size += instruction.GetSize();
+            var loops = instruction.Operand switch
+            {
+                Instruction target => instructions.IndexOf(target) <= i,
+                Instruction[] targets => Array.Exists(targets, t => instructions.IndexOf(t) <= i),
+                _ => false,
+            };
+            if (size > MaxSize || loops)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static bool IsAsyncStateMachine(TypeDef type)
     {

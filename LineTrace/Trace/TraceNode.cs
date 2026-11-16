@@ -111,19 +111,58 @@ public sealed class TraceNode
         return (ticks, bytes);
     }
 
+    // Lookup hint: code runs the same path again and again (loops, repeated calls), so the child wanted next is
+    // usually the one that followed the last child last time, or the last child itself.
+    private TraceNode? _last;
+    private TraceNode? _successor;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal TraceNode GetOrAddChild(string name, bool external, int line, string? sourceFile)
     {
+        var last = _last;
+        if (last is not null)
+        {
+            if (last._successor is { } next && next.Is(name, external, line))
+            {
+                return _last = next;
+            }
+
+            if (last.Is(name, external, line))
+            {
+                return last;
+            }
+        }
+
+        var found = Find(name, external, line);
+        if (found is null)
+        {
+            found = new TraceNode(name, external, this, line, sourceFile);
+            Nodes.Add(found);
+        }
+
+        if (last is not null)
+        {
+            last._successor = found;
+        }
+
+        return _last = found;
+    }
+
+    private TraceNode? Find(string name, bool external, int line)
+    {
         foreach (var child in Nodes)
         {
-            if (child.Line == line && child.IsExternal == external && child.Name == name)
+            if (child.Is(name, external, line))
             {
                 return child;
             }
         }
 
-        var node = new TraceNode(name, external, this, line, sourceFile);
-        Nodes.Add(node);
-        return node;
+        return null;
     }
+
+    // Names are string literals from the patched IL, so the reference check usually decides.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool Is(string name, bool external, int line) =>
+        Line == line && IsExternal == external && ((object)Name == name || Name == name);
 }

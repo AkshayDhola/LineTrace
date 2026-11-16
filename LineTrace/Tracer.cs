@@ -12,30 +12,41 @@ public static class Tracer
     public static TraceSession Start() => Start(iterations: 1, measured: false);
     public static TraceNode? GetTrace() => Current?.Root;
 
-    internal static TraceSession Start(int iterations, bool measured)
+    internal static TraceSession Start(int iterations, bool measured, bool deep = true)
     {
         if (Current is not null)
         {
             throw new InvalidOperationException("A trace session is already running on this thread.");
         }
 
-        return Current = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate());
+        return Current = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate(), deep: deep);
     }
 
     /// <summary>
     /// Starts a trace session that flows to the threads the root's continuations run on (through AsyncLocal).
     /// </summary>
-    internal static TraceSession StartAsync(int iterations, bool measured)
+    internal static TraceSession StartAsync(int iterations, bool measured, bool deep = true)
     {
         if (AsyncCurrent.Value is not null)
         {
             throw new InvalidOperationException("A trace session is already running in this async context.");
         }
 
-        var session = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate(), shared: true);
+        var session = new TraceSession(iterations, measured, _residual ??= TraceSession.Calibrate(), shared: true, deep: deep);
         AsyncCurrent.Value = session;
+        Interlocked.Increment(ref AsyncSessions);
         return session;
     }
 
-    internal static AsyncLocal<TraceSession?> AsyncCurrent = new();
+    internal static void StopAsync()
+    {
+        AsyncCurrent.Value = null;
+        Interlocked.Decrement(ref AsyncSessions);
+    }
+
+    internal static readonly AsyncLocal<TraceSession?> AsyncCurrent = new();
+
+    // Reading an AsyncLocal costs more than the rest of a hook's lookup, so hooks only read it while an async
+    // session runs somewhere in the process.
+    internal static int AsyncSessions;
 }
