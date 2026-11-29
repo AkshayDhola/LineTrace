@@ -38,7 +38,20 @@ public static class LineTraceRunner
                 }
 
                 Tracer.LastSession = null;
-                method.Invoke(method.IsStatic ? null : Activator.CreateInstance(method.DeclaringType!), null);
+                var result = method.Invoke(method.IsStatic ? null : Activator.CreateInstance(method.DeclaringType!), null);
+
+                // A patched async case runs every iteration to completion before it returns; waiting here only
+                // matters when the assembly was not patched.
+                switch (result)
+                {
+                    case Task task:
+                        task.GetAwaiter().GetResult();
+                        break;
+                    case ValueTask valueTask:
+                        valueTask.GetAwaiter().GetResult();
+                        break;
+                }
+
                 sessions.Add(Tracer.LastSession
                     ?? throw new InvalidOperationException("nothing was recorded. Is the assembly patched (LineTrace package referenced, LineTraceEnabled not false)?"));
             }

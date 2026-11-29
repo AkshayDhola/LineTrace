@@ -1,6 +1,12 @@
 <Project>
   <PropertyGroup>
     <LineTraceEnabled Condition="'$(LineTraceEnabled)' == ''">true</LineTraceEnabled>
+    <!-- Patch the solution's other projects (ProjectReference) too, so [LineTrace(Deep = true)] can trace inside them. -->
+    <LineTraceProjectReferences Condition="'$(LineTraceProjectReferences)' == ''">true</LineTraceProjectReferences>
+    <!-- Referenced projects are traced per method; line hooks there make deep runs many times slower. -->
+    <LineTraceProjectReferenceLines Condition="'$(LineTraceProjectReferenceLines)' == ''">false</LineTraceProjectReferenceLines>
+    <_LineTraceProjectOptions>deep</_LineTraceProjectOptions>
+    <_LineTraceProjectOptions Condition="'$(LineTraceProjectReferenceLines)' == 'true'">lines,deep</_LineTraceProjectOptions>
     <LineTraceDotnet Condition="'$(LineTraceDotnet)' == ''">$(DOTNET_HOST_PATH)</LineTraceDotnet>
     <LineTraceDotnet Condition="'$(LineTraceDotnet)' == ''">dotnet</LineTraceDotnet>
     <LineTraceRewriter Condition="'$(LineTraceRewriter)' == ''">$(MSBuildThisFileDirectory)../tools/rewriter/LineTrace.Rewriter.dll</LineTraceRewriter>
@@ -11,6 +17,14 @@
       <_LineTraceArg Include="&quot;$(TargetPath)=lines&quot;" />
       <_LineTraceArg Include="@(LineTraceAssembly->'&quot;$(TargetDir)%(Identity).dll&quot;')" Condition="'%(LineTraceAssembly.Lines)' != 'true'" />
       <_LineTraceArg Include="@(LineTraceAssembly->'&quot;$(TargetDir)%(Identity).dll=lines&quot;')" Condition="'%(LineTraceAssembly.Lines)' == 'true'" />
+    </ItemGroup>
+
+    <!-- Referenced projects are source the user owns; NuGet packages never come through ProjectReference.
+         Items listed in LineTraceAssembly keep their own setting (always traced). -->
+    <ItemGroup Condition="'$(LineTraceProjectReferences)' == 'true'">
+      <_LineTraceProject Include="@(ReferencePath->'%(Filename)')" Condition="'%(ReferencePath.ReferenceSourceTarget)' == 'ProjectReference'" />
+      <_LineTraceProject Remove="@(LineTraceAssembly);LineTrace" />
+      <_LineTraceArg Include="@(_LineTraceProject->'&quot;$(TargetDir)%(Identity).dll=$(_LineTraceProjectOptions)&quot;')" Condition="Exists('$(TargetDir)%(Identity).dll')" />
     </ItemGroup>
 
     <Exec Command="&quot;$(LineTraceDotnet)&quot; &quot;$(LineTraceRewriter)&quot; &quot;$(TargetDir)LineTrace.dll&quot; @(_LineTraceArg, ' ')" />

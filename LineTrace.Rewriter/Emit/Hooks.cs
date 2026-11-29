@@ -5,6 +5,7 @@ namespace LineTrace.Rewriter.Emit;
 internal sealed class Hooks
 {
     public IMethod Enter { get; }
+    public IMethod EnterDeep { get; }
     public IMethod Exit { get; }
     public IMethod Unwind { get; }
     public IMethod Line { get; }
@@ -12,11 +13,14 @@ internal sealed class Hooks
     public IMethod ExitExternal { get; }
     public IMethod StartRoot { get; }
     public IMethod StopRoot { get; }
+    public IMethod StartRootAsync { get; }
+    public IMethod StopRootAsync { get; }
     
     public Hooks(ModuleDef module, TypeDef hooks)
     {
         IMethod Import(string name) => module.Import(hooks.FindMethod(name) ?? throw new RewriteException($"TraceHooks.{name} not found."));
         Enter = Import("Enter");
+        EnterDeep = Import("EnterDeep");
         Exit = Import("Exit");
         Unwind = Import("Unwind");
         Line = Import("Line");
@@ -24,5 +28,7 @@ internal sealed class Hooks
         ExitExternal = Import("ExitExternal");
         StartRoot = Import("StartRoot");
         StopRoot = Import("StopRoot");
+        StartRootAsync = Import("StartRootAsync");
+        StopRootAsync = Import("StopRootAsync");
     }
 }

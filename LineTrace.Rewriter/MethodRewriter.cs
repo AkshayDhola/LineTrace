@@ -5,7 +5,9 @@ using LineTrace.Rewriter.Helpers;
 
 namespace LineTrace.Rewriter;
 
-internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks hooks, bool lines, HashSet<string> userAssemblies)
+// A deep method (from a referenced project) enters through EnterDeep, and its calls into other libraries are not
+// wrapped: they count in its Self, which keeps deep runs fast.
+internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks hooks, bool deep, bool lines, HashSet<string> userAssemblies)
 {
     private const int HiddenLine = 0xFEEFEE;
 
@@ -34,7 +36,11 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
             AddLineHooks();
         }
 
-        WrapExternalCalls();
+        if (!deep)
+        {
+            WrapExternalCalls();
+        }
+
         UnwindInCatch();
         WrapMethodBody();
 
@@ -42,48 +48,64 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
         body.OptimizeMacros();
     }
 
+    // Both passes rebuild the list in one go: inserting in place costs O(n) per hook, which adds up on methods
+    // with thousands of instructions. Hooks go in with Il.Hook (anchor trick), so jumps to an anchor run its hook.
     private void AddLineHooks()
     {
-        foreach (var anchor in new List<Instruction>(il))
+        var result = new List<Instruction>(il.Count * 4);
+        var afterPrefix = false;
+        foreach (var anchor in il)
         {
-            if (anchor.SequencePoint is not { } sp || sp.StartLine == HiddenLine)
+            var isPrefix = anchor.OpCode.OpCodeType == OpCodeType.Prefix;
+            if (anchor.SequencePoint is { } sp && sp.StartLine != HiddenLine && !afterPrefix)
             {
-                continue;
+                sourceFile ??= sp.Document.Url;
+                Il.Hook(result, anchor,
+                    Instruction.Create(OpCodes.Ldloc, frame),
+                    Instruction.Create(OpCodes.Ldc_I4, sp.StartLine),
+                    Instruction.Create(OpCodes.Call, hooks.Line));
+            }
+            else
+            {
+                result.Add(anchor);
             }
 
-            var index = il.IndexOf(anchor);
-            if (index > 0 && il[index - 1].OpCode.OpCodeType == OpCodeType.Prefix)
-            {
-                continue;
-            }
-
-            sourceFile ??= sp.Document.Url;
-            Il.InsertBefore(il, anchor,
-                Instruction.Create(OpCodes.Ldloc, frame),
-                Instruction.Create(OpCodes.Ldc_I4, sp.StartLine),
-                Instruction.Create(OpCodes.Call, hooks.Line));
+            afterPrefix = isPrefix;
         }
+
+        Il.Replace(il, result);
     }
 
     private void WrapExternalCalls()
     {
-        foreach (var call in new List<Instruction>(il))
+        var result = new List<Instruction>(il.Count + il.Count / 2);
+        for (var i = 0; i < il.Count; i++)
         {
+            var instruction = il[i];
+            var prefixed = instruction.OpCode.OpCodeType == OpCodeType.Prefix && i + 1 < il.Count;
+            var call = prefixed ? il[i + 1] : instruction;
             if (call.OpCode.Code is not (Code.Call or Code.Callvirt or Code.Newobj)
                 || call.Operand is not IMethod target
                 || !IsExternal(target, call.OpCode.Code))
             {
+                result.Add(instruction);
                 continue;
             }
 
-            var index = il.IndexOf(call);
-            var anchor = index > 0 && il[index - 1].OpCode.OpCodeType == OpCodeType.Prefix ? il[index - 1] : call;
-            var moved = Il.InsertBefore(il, anchor,
+            // A prefix must stay right before its call, so the hook goes before the prefix.
+            Il.Hook(result, instruction,
                 Instruction.Create(OpCodes.Ldstr, NodeNameHelper.External(target, call.OpCode.Code)),
                 Instruction.Create(OpCodes.Call, hooks.EnterExternal));
-            var actual = anchor == call ? moved : call;
-            il.Insert(il.IndexOf(actual) + 1, Instruction.Create(OpCodes.Call, hooks.ExitExternal));
+            if (prefixed)
+            {
+                result.Add(call);
+                i++;
+            }
+
+            result.Add(Instruction.Create(OpCodes.Call, hooks.ExitExternal));
         }
+
+        Il.Replace(il, result);
     }
 
     private bool IsExternal(IMethod target, Code code)
@@ -130,7 +152,8 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
 
     private void WrapMethodBody()
     {
-        var isVoid = method.MethodSig.RetType.ElementType == ElementType.Void;
+        // An init accessor returns "void modreq(IsExternalInit)". Remove the modifiers, else it is not seen as void.
+        var isVoid = method.MethodSig.RetType.RemoveModifiers().ElementType == ElementType.Void;
         var result = isVoid ? null : new Local(method.MethodSig.RetType, "$result");
         if (result is not null)
         {
@@ -138,24 +161,32 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
         }
 
         var end = isVoid ? Instruction.Create(OpCodes.Ret) : Instruction.Create(OpCodes.Ldloc, result);
-        foreach (var ret in new List<Instruction>(il))
+        if (isVoid)
         {
-            if (ret.OpCode.Code != Code.Ret)
+            foreach (var ret in il)
             {
-                continue;
+                if (ret.OpCode.Code == Code.Ret)
+                {
+                    ret.OpCode = OpCodes.Leave;
+                    ret.Operand = end;
+                }
+            }
+        }
+        else
+        {
+            var rewritten = new List<Instruction>(il.Count + 8);
+            foreach (var ret in il)
+            {
+                rewritten.Add(ret);
+                if (ret.OpCode.Code == Code.Ret)
+                {
+                    ret.OpCode = OpCodes.Stloc;
+                    ret.Operand = result;
+                    rewritten.Add(Instruction.Create(OpCodes.Leave, end));
+                }
             }
 
-            if (isVoid)
-            {
-                ret.OpCode = OpCodes.Leave;
-                ret.Operand = end;
-            }
-            else
-            {
-                ret.OpCode = OpCodes.Stloc;
-                ret.Operand = result;
-                il.Insert(il.IndexOf(ret) + 1, Instruction.Create(OpCodes.Leave, end));
-            }
+            Il.Replace(il, rewritten);
         }
 
         var tryStart = il[0];
@@ -187,7 +218,7 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
         // Plain inserts, not the anchor trick: a loop back to the first instruction must not re-run Enter.
         il.Insert(0, Instruction.Create(OpCodes.Ldstr, displayName));
         il.Insert(1, sourceFile is null ? Instruction.Create(OpCodes.Ldnull) : Instruction.Create(OpCodes.Ldstr, sourceFile));
-        il.Insert(2, Instruction.Create(OpCodes.Call, hooks.Enter));
+        il.Insert(2, Instruction.Create(OpCodes.Call, deep ? hooks.EnterDeep : hooks.Enter));
         il.Insert(3, Instruction.Create(OpCodes.Stloc, frame));
     }
 }
