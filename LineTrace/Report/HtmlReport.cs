@@ -1,375 +1,268 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
-using LineTrace.Report.Helpers;
+using System.Text;
+using System.Text.Encodings.Web;
 using LineTrace.Trace;
 
 namespace LineTrace.Report;
 
 internal static class HtmlReport
 {
-    private const double FoldShare = 1;  // calls under this % of the case's time and allocations are folded into "+ N more"
+    private const string PageTemplateResource = "LineTrace.report.html";
+
+    private static readonly Dictionary<string, string> Templates = new()
+    {
+        ["caseRow"] = """
+            <tr><td><a href="#case-{{index}}">{{name}}</a></td><td><b style="--w:{{timeBar}}%">{{time}}</b></td><td><b class="a" style="--w:{{allocBar}}%">{{alloc}}</b></td><td>{{iterations}}</td></tr>
+            """,
+        ["caseSection"] = """
+            <section id="case-{{index}}">
+            <h2>{{name}}</h2>
+            <p class="meta">{{time}} · {{alloc}} allocated · {{iterations}} · {{warmup}}</p>
+            <div class="tree">
+            <p class="th"><span>Method / line</span><span>Share</span><span>Calls</span><span>Time</span><span>Self</span><span>Alloc</span><span>Self alloc</span></p>
+            {{rows}}</div>
+            </section>
+            """,
+        ["treeRow"] = """
+            <p class="{{kind}}"><span style="--d:{{depth}}">{{label}}</span><b{{bar}}>{{share}}%</b><span>{{calls}}</span><span>{{time}}</span><span{{selfHeat}}>{{self}}</span><span>{{alloc}}</span><span{{allocHeat}}>{{selfAlloc}}</span></p>
+            """,
+    };
+
+    private readonly record struct CaseTotals(
+        double Iterations,
+        double TotalNanoseconds,
+        double TotalBytes,
+        double MaxLineSelfNanoseconds,
+        double MaxLineSelfBytes);
 
     public static void Write(string path, string title, List<TraceSession> sessions)
     {
-        var lineHooks = false;
-        double maxTime = 0, maxAlloc = 0;
+        var hasLineLevel = false;
+        double maxCaseNanoseconds = 0, maxCaseBytes = 0;
         foreach (var session in sessions)
         {
-            lineHooks |= HasLines(session.Root);
-            maxTime = Math.Max(maxTime, session.Root.InclusiveNanoseconds / session.Iterations);
-            maxAlloc = Math.Max(maxAlloc, session.Root.InclusiveBytes / (double)session.Iterations);
+            hasLineLevel |= GetAllNodes(session.Root).Any(node => node.Line > 0);
+            maxCaseNanoseconds = Math.Max(maxCaseNanoseconds, session.Root.InclusiveNanoseconds / session.Iterations);
+            maxCaseBytes = Math.Max(maxCaseBytes, session.Root.InclusiveBytes / (double)session.Iterations);
         }
 
-        using var w = new StreamWriter(path);
-        w.Write(HtmlTemplate.Head);
-        HtmlHelper.Text(w, title);
-        w.Write(HtmlTemplate.Body);
-        HtmlHelper.Text(w, title);
-        w.Write("</h1>\n<p class=\"meta\">");
-        HtmlHelper.Value(w, DateTime.Now, "yyyy-MM-dd HH:mm");
-        w.Write(" · ");
-        HtmlHelper.Text(w, RuntimeInformation.FrameworkDescription);
-        w.Write(" · ");
-        HtmlHelper.Text(w, RuntimeInformation.OSDescription);
-        w.Write(' ');
-        HtmlHelper.Value(w, RuntimeInformation.ProcessArchitecture);
-        w.Write(" · ");
-        HtmlHelper.Value(w, Environment.ProcessorCount);
-        w.Write(" CPUs · ");
-        w.Write(lineHooks ? "line hooks" : "method level");
-        w.Write("</p>\n");
-
-        w.Write(HtmlTemplate.CasesHead);
-        for (var i = 0; i < sessions.Count; i++)
+        var caseRows = new StringBuilder();
+        var caseSections = new StringBuilder();
+        for (var index = 0; index < sessions.Count; index++)
         {
-            var root = sessions[i].Root;
-            double n = sessions[i].Iterations;
-            w.Write("<tr><td><a href=\"#case-");
-            HtmlHelper.Value(w, i);
-            w.Write("\">");
-            HtmlHelper.Text(w, CaseName(sessions[i]));
-            w.Write("</a></td><td>");
-            Bar(w, root.InclusiveNanoseconds / n, maxTime, null);
-            HtmlHelper.Time(w, root.InclusiveNanoseconds / n);
-            w.Write("</b></td><td>");
-            Bar(w, root.InclusiveBytes / n, maxAlloc, "a");
-            HtmlHelper.Bytes(w, root.InclusiveBytes / n);
-            w.Write("</b></td><td>");
-            HtmlHelper.Count(w, n);
-            w.Write("</td></tr>\n");
+            var root = sessions[index].Root;
+            double iterations = sessions[index].Iterations;
+            caseRows.Append(FillTemplate(Templates["caseRow"],
+            [
+                ("index", FormatNumber(index)),
+                ("name", EncodeHtml(GetCaseName(sessions[index]))),
+                ("timeBar", FormatNumber(CalculatePercent(root.InclusiveNanoseconds / iterations, maxCaseNanoseconds))),
+                ("time", FormatExecutionTime(root.InclusiveNanoseconds / iterations)),
+                ("allocBar", FormatNumber(CalculatePercent(root.InclusiveBytes / iterations, maxCaseBytes))),
+                ("alloc", FormatAllocatedBytes(root.InclusiveBytes / iterations)),
+                ("iterations", FormatCount(iterations)),
+            ]));
+            caseSections.Append(BuildCaseSection(index, sessions[index]));
         }
 
-        w.Write(HtmlTemplate.Notes);
-        var sources = new Dictionary<string, string[]>();
-        for (var i = 0; i < sessions.Count; i++)
-        {
-            Case(w, i, sessions[i], sources);
-        }
-
-        w.Write(HtmlTemplate.End);
+        File.WriteAllText(path, FillTemplate(ReadPageTemplate(),
+        [
+            ("title", EncodeHtml(title)),
+            ("date", DateTime.Now.ToString("yyyy MMMM dd", CultureInfo.InvariantCulture)),
+            ("framework", EncodeHtml(RuntimeInformation.FrameworkDescription)),
+            ("os", EncodeHtml(RuntimeInformation.OSDescription)),
+            ("architecture", RuntimeInformation.ProcessArchitecture.ToString()),
+            ("cpus", FormatNumber(Environment.ProcessorCount)),
+            ("level", hasLineLevel ? "Line Level" : "Method Level"),
+            ("cases", caseRows.ToString()),
+            ("sections", caseSections.ToString()),
+        ]));
     }
 
-    private static string CaseName(TraceSession session) =>
-        session.Root.Nodes.Count > 0 ? session.Root.Nodes[0].Name : "trace";
-
-    private static void Case(TextWriter w, int index, TraceSession session, Dictionary<string, string[]> sources)
+    private static string BuildCaseSection(int index, TraceSession session)
     {
         var root = session.Root;
-        var tree = new Tree(w, session.Iterations, root.InclusiveNanoseconds, root.InclusiveBytes, sources);
-        MaxLine(root, ref tree.MaxSelf, ref tree.MaxSelfAlloc);
+        var lines = GetAllNodes(root).Where(node => node.Line > 0).ToList();
+        var totals = new CaseTotals(
+            session.Iterations,
+            root.InclusiveNanoseconds,
+            root.InclusiveBytes,
+            lines.Select(line => line.ExclusiveNanoseconds).DefaultIfEmpty().Max(),
+            lines.Select(line => (double)line.ExclusiveBytes).DefaultIfEmpty().Max());
 
-        w.Write("\n<section id=\"case-");
-        HtmlHelper.Value(w, index);
-        w.Write("\">\n<h2>");
-        HtmlHelper.Text(w, CaseName(session));
-        w.Write("</h2>\n<p class=\"meta\">");
-        HtmlHelper.Time(w, root.InclusiveNanoseconds / tree.N);
-        w.Write(" · ");
-        HtmlHelper.Bytes(w, root.InclusiveBytes / tree.N);
-        w.Write(" allocated · ");
-        HtmlHelper.Count(w, tree.N);
-        w.Write(tree.N == 1 ? " iteration" : " iterations");
-        w.Write("</p>\n");
+        var treeRows = new StringBuilder();
+        foreach (var node in root.Nodes.OrderByDescending(node => node.Ticks))
+        {
+            AppendTreeRows(treeRows, totals, node, 0);
+        }
 
-        w.Write(HtmlTemplate.TreeHead);
-        Calls(tree, root.Nodes, 0, fold: false);
-        w.Write("</div>\n</section>\n");
+        return FillTemplate(Templates["caseSection"],
+        [
+            ("index", FormatNumber(index)),
+            ("name", EncodeHtml(GetCaseName(session))),
+            ("time", FormatExecutionTime(totals.TotalNanoseconds / totals.Iterations)),
+            ("alloc", FormatAllocatedBytes(totals.TotalBytes / totals.Iterations)),
+            ("iterations", FormatCount(totals.Iterations) + (Math.Abs(totals.Iterations - 1) < 0.0001 ? " iteration" : " iterations")),
+            ("warmup", session.Warmup > 0 ? FormatCount(session.Warmup) + " warm-up" : "no warm-up"),
+            ("rows", treeRows.ToString()),
+        ]);
     }
 
-    private sealed class Tree(TextWriter w, double n, double total, double totalBytes, Dictionary<string, string[]> sources)
+    // A row for the node, then its executed lines in source order, then the calls it made, hottest first.
+    private static void AppendTreeRows(StringBuilder treeRows, CaseTotals totals, TraceNode node, int depth, string lineCode = "")
     {
-        public readonly TextWriter W = w;
-        public readonly double N = n;
-        public readonly double Total = total;
-        public readonly double TotalBytes = totalBytes;
-        public readonly Dictionary<string, string[]> Sources = sources;
-        public double MaxSelf;
-        public double MaxSelfAlloc;
-
-        public double Share(TraceNode node) => Total > 0 ? Math.Clamp(node.InclusiveNanoseconds / Total * 100, 0, 100) : 0;
-
-        public double AllocShare(TraceNode node) => TotalBytes > 0 ? Math.Clamp(node.InclusiveBytes / TotalBytes * 100, 0, 100) : 0;
-
-        // A call that costs little time but allocates a real share of the case's memory stays visible.
-        public bool Shown(TraceNode node) => Share(node) >= FoldShare || AllocShare(node) >= FoldShare;
-    }
-
-    // A traced method, then its executed lines (source order), then calls it made outside any line.
-    private static void Method(Tree t, TraceNode node, int depth)
-    {
-        var lines = new List<TraceNode>();
-        var calls = new List<TraceNode>();
-        foreach (var child in node.Nodes)
+        if (node.Line > 0)
         {
-            (child.Line > 0 ? lines : calls).Add(child);
+            treeRows.Append(BuildTreeRow(totals, "l", depth, $"<i>{node.Line}</i>{lineCode}", node));
         }
-
-        Row(t.W, "m", depth);
-        HtmlHelper.Text(t.W, node.Name);
-        t.W.Write("</span>");
-        Cells(t, node, t.Share(node), heat: false);
-        t.W.Write("</p>\n");
-
-        if (lines.Count > 0)
+        else if (node.IsExternal)
         {
-            lines.Sort((a, b) => a.Line.CompareTo(b.Line));
-            var source = Source(node.SourceFile, t.Sources);
-            var dedent = Dedent(source, lines);
-            foreach (var line in lines)
-            {
-                Line(t, line, depth + 1, source, dedent);
-            }
-        }
-
-        // Only tiny calls and no lines: their cost is already in this row's Time.
-        if (lines.Count > 0 || calls.Exists(t.Shown))
-        {
-            Calls(t, calls, depth + 1, fold: true);
-        }
-    }
-
-    private static void Line(Tree t, TraceNode line, int depth, string[] source, int dedent)
-    {
-        Row(t.W, "l", depth);
-        t.W.Write("<i>");
-        HtmlHelper.Value(t.W, line.Line);
-        t.W.Write("</i>");
-        if (line.Line <= source.Length)
-        {
-            var text = source[line.Line - 1].AsSpan();
-            var indent = text.Length - text.TrimStart().Length;
-            HtmlHelper.Text(t.W, text[Math.Min(dedent, indent)..].TrimEnd());
-        }
-
-        t.W.Write("</span>");
-        Cells(t, line, t.Share(line), heat: true);
-        t.W.Write("</p>\n");
-
-        // Only tiny calls: their cost is already in the line's Time.
-        if (line.Nodes.Exists(t.Shown))
-        {
-            Calls(t, line.Nodes, depth + 1, fold: true);
-        }
-    }
-
-    // Calls hottest first; with fold on, the ones under FoldShare become one "+ N more" row.
-    private static void Calls(Tree t, List<TraceNode> nodes, int depth, bool fold)
-    {
-        var sorted = new List<TraceNode>(nodes);
-        sorted.Sort((a, b) => b.Ticks.CompareTo(a.Ticks));
-        int folded = 0;
-        double time = 0, bytes = 0;
-        foreach (var node in sorted)
-        {
-            if (fold && !t.Shown(node))
-            {
-                folded++;
-                time += node.InclusiveNanoseconds;
-                bytes += node.InclusiveBytes;
-                continue;
-            }
-
-            if (!node.IsExternal)
-            {
-                Method(t, node, depth);
-                continue;
-            }
-
-            Row(t.W, "x", depth);
-            HtmlHelper.Text(t.W, node.Name);
-            t.W.Write("<em>external</em></span>");
-            Cells(t, node, t.Share(node), heat: false);
-            t.W.Write("</p>\n");
-
-            // Traced code can run beneath an external call: a deep run into a referenced project that is reached
-            // through a library virtual (an override of DbCommand.ExecuteNonQuery, Stream.Read, ...), or a callback.
-            if (node.Nodes.Exists(t.Shown))
-            {
-                Calls(t, node.Nodes, depth + 1, fold: true);
-            }
-        }
-
-        if (folded == 0)
-        {
-            return;
-        }
-
-        Row(t.W, "f", depth);
-        t.W.Write("+ ");
-        HtmlHelper.Value(t.W, folded);
-        t.W.Write(" more &lt; 1%</span>");
-        var share = t.Total > 0 ? Math.Clamp(time / t.Total * 100, 0, 100) : 0;
-        t.W.Write("<b>");
-        HtmlHelper.Value(t.W, share, "0.0");
-        t.W.Write("%</b><span></span><span>");
-        HtmlHelper.Time(t.W, time / t.N);
-        t.W.Write("</span><span></span><span>");
-        HtmlHelper.Bytes(t.W, bytes / t.N);
-        t.W.Write("</span><span></span></p>\n");
-    }
-
-    // Opens a row and its first, indented cell; the caller writes the name and closes the span.
-    private static void Row(TextWriter w, string kind, int depth)
-    {
-        w.Write("<p class=\"");
-        w.Write(kind);
-        w.Write("\">");
-        Name(w, depth);
-    }
-
-    private static void Name(TextWriter w, int depth)
-    {
-        if (depth == 0)
-        {
-            w.Write("<span>");
-            return;
-        }
-
-        w.Write("<span style=\"--d:");
-        HtmlHelper.Value(w, depth);
-        w.Write("\">");
-    }
-
-    private static void Cells(Tree t, TraceNode node, double share, bool heat)
-    {
-        var w = t.W;
-        if (share < 0.5)
-        {
-            w.Write("<b>"); // nothing to draw
+            treeRows.Append(BuildTreeRow(totals, "x", depth, EncodeHtml(node.Name) + "<em>external</em>", node));
         }
         else
         {
-            Bar(w, share, 100, null);
+            treeRows.Append(BuildTreeRow(totals, "m", depth, EncodeHtml(node.Name), node));
         }
 
-        HtmlHelper.Value(w, share, "0.0");
-        w.Write("%</b><span>");
-        HtmlHelper.Count(w, node.Calls / t.N);
-        w.Write("</span><span>");
-        HtmlHelper.Time(w, node.InclusiveNanoseconds / t.N);
-        w.Write("</span>");
-        Heat(w, heat ? node.ExclusiveNanoseconds : 0, t.MaxSelf);
-        HtmlHelper.Time(w, node.ExclusiveNanoseconds / t.N);
-        w.Write("</span><span>");
-        HtmlHelper.Bytes(w, node.InclusiveBytes / t.N);
-        w.Write("</span>");
-        Heat(w, heat ? node.ExclusiveBytes : 0, t.MaxSelfAlloc);
-        HtmlHelper.Bytes(w, node.ExclusiveBytes / t.N);
-        w.Write("</span>");
+        var lines = node.Nodes.Where(child => child.Line > 0).OrderBy(child => child.Line).ToList();
+        if (lines.Count > 0)
+        {
+            var sourceLines = ReadSourceLines(node.SourceFile);
+            var commonIndent = GetCommonIndent(sourceLines, lines);
+            foreach (var line in lines)
+            {
+                AppendTreeRows(treeRows, totals, line, depth + 1, GetLineCode(sourceLines, line.Line, commonIndent));
+            }
+        }
+
+        foreach (var call in node.Nodes.Where(child => child.Line == 0).OrderByDescending(child => child.Ticks))
+        {
+            AppendTreeRows(treeRows, totals, call, depth + 1);
+        }
     }
 
-    // Opens a <b> whose bottom meter is value / max wide; the caller writes the label and closes it.
-    private static void Bar(TextWriter w, double value, double max, string? kind)
+    private static string BuildTreeRow(CaseTotals totals, string kind, int depth, string label, TraceNode node)
     {
-        var width = max > 0 ? Math.Clamp(value / max * 100, 0, 100) : 0;
-        w.Write(kind is null ? "<b style=\"--w:" : "<b class=\"a\" style=\"--w:");
-        HtmlHelper.Value(w, width, "0");
-        w.Write("%\">");
+        var share = CalculatePercent(node.InclusiveNanoseconds, totals.TotalNanoseconds);
+        var isLine = kind == "l";
+        return FillTemplate(Templates["treeRow"],
+        [
+            ("kind", kind),
+            ("depth", FormatNumber(depth)),
+            ("label", label),
+            ("bar", share < 0.5 ? "" : $" style=\"--w:{FormatNumber(share)}%\""),
+            ("share", FormatNumber(share, "0.0")),
+            ("calls", FormatCount(node.Calls / totals.Iterations)),
+            ("time", FormatExecutionTime(node.InclusiveNanoseconds / totals.Iterations)),
+            ("selfHeat", isLine ? BuildHeatStyle(node.ExclusiveNanoseconds, totals.MaxLineSelfNanoseconds) : ""),
+            ("self", FormatExecutionTime(node.ExclusiveNanoseconds / totals.Iterations)),
+            ("alloc", FormatAllocatedBytes(node.InclusiveBytes / totals.Iterations)),
+            ("allocHeat", isLine ? BuildHeatStyle(node.ExclusiveBytes, totals.MaxLineSelfBytes) : ""),
+            ("selfAlloc", FormatAllocatedBytes(node.ExclusiveBytes / totals.Iterations)),
+        ]);
     }
 
-    // Opens a cell, shaded by value / max when there is anything to shade.
-    private static void Heat(TextWriter w, double value, double max)
+    private static string FillTemplate(string template, ReadOnlySpan<(string Key, string Value)> values)
+    {
+        foreach (var (key, value) in values)
+        {
+            template = template.Replace("{{" + key + "}}", value);
+        }
+
+        return template;
+    }
+
+    private static string ReadPageTemplate()
+    {
+        using var stream = typeof(HtmlReport).Assembly.GetManifestResourceStream(PageTemplateResource)
+            ?? throw new InvalidOperationException(PageTemplateResource + " is not embedded.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private static string EncodeHtml(string text) => HtmlEncoder.Default.Encode(text).Replace("{", "&#123;");
+
+    private static IEnumerable<TraceNode> GetAllNodes(TraceNode node) =>
+        node.Nodes.SelectMany(child => GetAllNodes(child).Prepend(child));
+
+    private static string GetCaseName(TraceSession session)
+    {
+        return session.Root.Nodes.Count > 0 ? session.Root.Nodes[0].Name : "trace";
+    }
+
+    private static string BuildHeatStyle(double value, double max)
     {
         var heat = max > 0 ? Math.Clamp(value / max, 0, 1) : 0;
-        if (heat < 0.005)
-        {
-            w.Write("<span>");
-            return;
-        }
-
-        w.Write("<span style=\"--h:");
-        HtmlHelper.Value(w, heat, "0.##");
-        w.Write("\">");
+        return heat < 0.005 ? "" : $" style=\"--h:{FormatNumber(heat, "0.##")}\"";
     }
 
-    private static void MaxLine(TraceNode node, ref double maxSelf, ref double maxSelfAlloc)
+    private static string[] ReadSourceLines(string? file)
     {
-        foreach (var child in node.Nodes)
-        {
-            if (child.Line > 0)
-            {
-                maxSelf = Math.Max(maxSelf, child.ExclusiveNanoseconds);
-                maxSelfAlloc = Math.Max(maxSelfAlloc, child.ExclusiveBytes);
-            }
-
-            MaxLine(child, ref maxSelf, ref maxSelfAlloc);
-        }
+        return file is not null && File.Exists(file)
+            ? [..File.ReadAllLines(file).Select(line => line.Replace("\t", "    "))]
+            : [];
     }
 
-    private static bool HasLines(TraceNode node)
+    private static string GetLineCode(string[] sourceLines, int line, int commonIndent)
     {
-        foreach (var child in node.Nodes)
+        if (line > sourceLines.Length)
         {
-            if (child.Line > 0 || HasLines(child))
-            {
-                return true;
-            }
+            return "";
         }
 
-        return false;
+        var text = sourceLines[line - 1];
+        var indent = text.Length - text.TrimStart().Length;
+        return EncodeHtml(text[Math.Min(commonIndent, indent)..].TrimEnd());
     }
 
-    // Common indent of the executed lines, so nested code keeps its relative indent.
-    private static int Dedent(string[] source, List<TraceNode> lines)
+    private static int GetCommonIndent(string[] sourceLines, List<TraceNode> lines)
     {
-        var dedent = int.MaxValue;
-        foreach (var line in lines)
+        var commonIndent = int.MaxValue;
+        foreach (var line in lines.Select(node => node.Line))
         {
-            if (line.Line > source.Length)
+            if (line > sourceLines.Length)
             {
                 continue;
             }
 
-            // The closing brace sits one level out from the body, so it does not count.
-            var text = source[line.Line - 1];
-            var trimmed = text.AsSpan().TrimStart();
-            var indent = text.Length - trimmed.Length;
-            if (indent < text.Length && trimmed[0] != '}')
+            var text = sourceLines[line - 1];
+            var trimmed = text.TrimStart();
+            if (trimmed.Length > 0 && trimmed[0] != '}')
             {
-                dedent = Math.Min(dedent, indent);
+                commonIndent = Math.Min(commonIndent, text.Length - trimmed.Length);
             }
         }
 
-        return dedent == int.MaxValue ? 0 : dedent;
+        return commonIndent == int.MaxValue ? 0 : commonIndent;
     }
 
-    private static string[] Source(string? file, Dictionary<string, string[]> sources)
+    private static string FormatNumber(double value, string format = "0") => value.ToString(format, CultureInfo.InvariantCulture);
+
+    private static double CalculatePercent(double value, double total) => total > 0 ? Math.Clamp(value / total * 100, 0, 100) : 0;
+
+    private static string FormatCount(double value) =>
+        FormatNumber(value, Math.Abs(value - Math.Round(value)) < 0.0001 ? "0" : "0.##");
+
+    private static string FormatExecutionTime(double nanoseconds)
     {
-        if (file is null)
+        nanoseconds = Math.Max(0, nanoseconds);
+        var (value, unit) = nanoseconds switch
         {
-            return [];
-        }
+            < 999.5 => (nanoseconds, " ns"),
+            < 999_500 => (nanoseconds / 1_000, " μs"),
+            < 999_500_000 => (nanoseconds / 1_000_000, " ms"),
+            _ => (nanoseconds / 1_000_000_000, " s"),
+        };
 
-        if (!sources.TryGetValue(file, out var lines))
-        {
-            lines = File.Exists(file) ? File.ReadAllLines(file) : [];
-            for (var i = 0; i < lines.Length; i++)
-            {
-                lines[i] = lines[i].Replace("\t", "    "); // same string back when there is no tab
-            }
-
-            sources[file] = lines;
-        }
-
-        return lines;
+        var format = unit == " ns" ? "0" : value switch { < 9.995 => "0.00", < 99.95 => "0.0", _ => "0" };
+        return FormatNumber(value, format) + unit;
     }
+
+    private static string FormatAllocatedBytes(double bytes) => Math.Abs(bytes) switch
+    {
+        < 1024 => FormatNumber(bytes) + " B",
+        < 1024 * 1024 => FormatNumber(bytes / 1024, "0.0") + " KB",
+        _ => FormatNumber(bytes / (1024 * 1024), "0.0") + " MB",
+    };
 }
