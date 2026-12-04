@@ -6,7 +6,7 @@ namespace LineTrace.Report;
 
 internal static class HtmlReport
 {
-    private const double FoldShare = 1;  // calls under this % of the case are folded into "+ N more"
+    private const double FoldShare = 1;  // calls under this % of the case's time and allocations are folded into "+ N more"
 
     public static void Write(string path, string title, List<TraceSession> sessions)
     {
@@ -74,7 +74,7 @@ internal static class HtmlReport
     private static void Case(TextWriter w, int index, TraceSession session, Dictionary<string, string[]> sources)
     {
         var root = session.Root;
-        var tree = new Tree(w, session.Iterations, root.InclusiveNanoseconds, sources);
+        var tree = new Tree(w, session.Iterations, root.InclusiveNanoseconds, root.InclusiveBytes, sources);
         MaxLine(root, ref tree.MaxSelf, ref tree.MaxSelfAlloc);
 
         w.Write("\n<section id=\"case-");
@@ -95,18 +95,22 @@ internal static class HtmlReport
         w.Write("</div>\n</section>\n");
     }
 
-    private sealed class Tree(TextWriter w, double n, double total, Dictionary<string, string[]> sources)
+    private sealed class Tree(TextWriter w, double n, double total, double totalBytes, Dictionary<string, string[]> sources)
     {
         public readonly TextWriter W = w;
         public readonly double N = n;
         public readonly double Total = total;
+        public readonly double TotalBytes = totalBytes;
         public readonly Dictionary<string, string[]> Sources = sources;
         public double MaxSelf;
         public double MaxSelfAlloc;
 
         public double Share(TraceNode node) => Total > 0 ? Math.Clamp(node.InclusiveNanoseconds / Total * 100, 0, 100) : 0;
 
-        public bool Shown(TraceNode node) => Share(node) >= FoldShare;
+        public double AllocShare(TraceNode node) => TotalBytes > 0 ? Math.Clamp(node.InclusiveBytes / TotalBytes * 100, 0, 100) : 0;
+
+        // A call that costs little time but allocates a real share of the case's memory stays visible.
+        public bool Shown(TraceNode node) => Share(node) >= FoldShare || AllocShare(node) >= FoldShare;
     }
 
     // A traced method, then its executed lines (source order), then calls it made outside any line.
@@ -195,6 +199,13 @@ internal static class HtmlReport
             t.W.Write("<em>external</em></span>");
             Cells(t, node, t.Share(node), heat: false);
             t.W.Write("</p>\n");
+
+            // Traced code can run beneath an external call: a deep run into a referenced project that is reached
+            // through a library virtual (an override of DbCommand.ExecuteNonQuery, Stream.Read, ...), or a callback.
+            if (node.Nodes.Exists(t.Shown))
+            {
+                Calls(t, node.Nodes, depth + 1, fold: true);
+            }
         }
 
         if (folded == 0)

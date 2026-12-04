@@ -31,7 +31,7 @@ internal static class HtmlTemplate
         <ul class="notes">
         <li>Per-iteration averages, cold run included. Compare shares, not absolute times.</li>
         <li>Self excludes calls; Time and Alloc include them.</li>
-        <li>Calls under 1% are folded into "+ N more".</li>
+        <li>Calls under 1% of the time and under 1% of the allocations are folded into "+ N more".</li>
         <li>Shading marks the hottest lines: blue for time, orange for allocations.</li>
         </ul>
 

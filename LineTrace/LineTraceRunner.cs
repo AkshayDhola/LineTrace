@@ -38,18 +38,27 @@ public static class LineTraceRunner
                 }
 
                 Tracer.LastSession = null;
-                var result = method.Invoke(method.IsStatic ? null : Activator.CreateInstance(method.DeclaringType!), null);
-
-                // A patched async case runs every iteration to completion before it returns; waiting here only
-                // matters when the assembly was not patched.
-                switch (result)
+                var instance = method.IsStatic ? null : Activator.CreateInstance(method.DeclaringType!);
+                try
                 {
-                    case Task task:
-                        task.GetAwaiter().GetResult();
-                        break;
-                    case ValueTask valueTask:
-                        valueTask.GetAwaiter().GetResult();
-                        break;
+                    var result = method.Invoke(instance, null);
+
+                    // A patched async case runs every iteration to completion before it returns; waiting here only
+                    // matters when the assembly was not patched.
+                    switch (result)
+                    {
+                        case Task task:
+                            task.GetAwaiter().GetResult();
+                            break;
+                        case ValueTask valueTask:
+                            valueTask.GetAwaiter().GetResult();
+                            break;
+                    }
+                }
+                finally
+                {
+                    // Each case gets its own instance; release what it holds (connections, files, ...) before the next.
+                    Dispose(instance);
                 }
 
                 sessions.Add(Tracer.LastSession
@@ -65,13 +74,44 @@ public static class LineTraceRunner
         if (sessions.Count > 0)
         {
             var title = assembly.GetName().Name!;
-            var path = Path.GetFullPath(Path.Combine("LineTrace.Artifacts", $"{title}-report.html"));
+            var path = Path.Combine(ArtifactsDirectory(assembly), $"{title}-report.html");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             HtmlReport.Write(path, title, sessions);
-            Console.WriteLine($"Report: {path}");
+            Console.WriteLine($"Report: {new Uri(path).AbsoluteUri}");
         }
 
         return failed ? 1 : 0;
+    }
+
+    private static void Dispose(object? instance)
+    {
+        switch (instance)
+        {
+            case IAsyncDisposable asyncDisposable:
+                asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                break;
+            case IDisposable disposable:
+                disposable.Dispose();
+                break;
+        }
+    }
+
+    /// <summary>
+    /// <c>LineTrace.Artifacts</c> next to the project, so the report lands in the same place whatever the working
+    /// directory: IDEs such as Rider and Visual Studio run from the output folder (<c>bin/Debug/net10.0</c>), which they
+    /// hide. The build records the project folder in the assembly; without it, the working directory is used.
+    /// </summary>
+    private static string ArtifactsDirectory(Assembly assembly)
+    {
+        foreach (var metadata in assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+        {
+            if (metadata.Key == "LineTrace.ProjectDirectory" && Directory.Exists(metadata.Value))
+            {
+                return Path.Combine(metadata.Value, "LineTrace.Artifacts");
+            }
+        }
+
+        return Path.GetFullPath("LineTrace.Artifacts");
     }
 
     private static bool Matches(string name, string[] filters)
