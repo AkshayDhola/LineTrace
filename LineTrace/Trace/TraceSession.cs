@@ -22,23 +22,27 @@ public sealed class TraceSession : IDisposable
     private long _overheadScaled;
     private long _overheadBytes;
 
-    // Without Deep, code from the solution's other projects is one external node: the frame of that node while
+    // Without IncludeProjectReferences, code from the solution's other projects is one external node: the frame of that node while
     // code inside it runs, else -1. Every hook is a no-op meanwhile, so that code runs at close to full speed.
-    internal readonly bool Deep;
+    internal readonly bool IncludeProjectReferences;
     internal int SuppressFrame = -1;
 
-    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual, bool shared = false, bool deep = true)
+    internal TraceSession(int iterations, bool measured, (Residual Hook, Residual Line) residual, bool shared = false, bool includeProjectReferences = true, int warmup = 0)
     {
         (HookResidual, LineResidual) = residual;
         Shared = shared;
-        Deep = deep;
+        IncludeProjectReferences = includeProjectReferences;
         Iterations = iterations;
+        Warmup = warmup;
         Measured = measured;
         Root = _current = new TraceNode("<root>", isExternal: false, parent: null);
     }
 
     public TraceNode Root { get; }
     public int Iterations { get; }
+
+    /// <summary>Untraced runs of the method before this session started.</summary>
+    public int Warmup { get; }
     internal bool Measured { get; }
     internal bool Suppressed => SuppressFrame >= 0;
 
@@ -183,7 +187,7 @@ public sealed class TraceSession : IDisposable
 
         _depth = current;
 
-        // Popping the external node that stands in for non-deep code ends the suppression, also on unwinding.
+        // Popping the external node that stands in for an untraced project reference ends the suppression, also on unwinding.
         if (SuppressFrame >= current)
         {
             SuppressFrame = -1;

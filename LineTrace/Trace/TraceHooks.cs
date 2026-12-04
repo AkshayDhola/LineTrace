@@ -18,11 +18,11 @@ public static class TraceHooks
     }
 
     /// <summary>
-    /// Enter for methods of the solution's other projects. A Deep session traces them like the app's own code;
-    /// otherwise the whole call is one external node and nothing inside it is recorded.
+    /// Enter for methods of referenced projects. A session with IncludeProjectReferences traces them like the app's
+    /// own code; otherwise the whole call is one external node and nothing inside it is recorded.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static int EnterDeep(string name, string? sourceFile)
+    public static int EnterProjectReference(string name, string? sourceFile)
     {
         var session = GetActiveSession();
         if (session is null || session.Suppressed || (session.Shared && !session.TryAcquire()))
@@ -30,7 +30,7 @@ public static class TraceHooks
             return -1;
         }
 
-        if (session.Deep)
+        if (session.IncludeProjectReferences)
         {
             return session.Push(name, external: false, session.HookResidual.Enter, sourceFile: sourceFile);
         }
@@ -94,10 +94,15 @@ public static class TraceHooks
     /// else the synchronous one (ThreadStatic).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static TraceSession? GetActiveSession() =>
-        Tracer.AsyncSessions > 0 ? Tracer.AsyncCurrent.Value ?? Tracer.Current : Tracer.Current;
+    private static TraceSession? GetActiveSession()
+    {
+        return Tracer.AsyncSessions > 0 ? Tracer.AsyncCurrent.Value ?? Tracer.Current : Tracer.Current;
+    }
 
-    public static TraceSession StartRoot(int iterations, bool deep) => Tracer.Start(iterations, measured: true, deep);
+    public static TraceSession StartRoot(int iterations, int warmup, bool includeProjectReferences)
+    {
+        return Tracer.Start(iterations, measured: true, includeProjectReferences, warmup);
+    }
 
     public static void StopRoot(TraceSession session)
     {
@@ -108,7 +113,10 @@ public static class TraceHooks
         }
     }
 
-    public static TraceSession StartRootAsync(int iterations, bool deep) => Tracer.StartAsync(iterations, measured: true, deep);
+    public static TraceSession StartRootAsync(int iterations, int warmup, bool includeProjectReferences)
+    {
+        return Tracer.StartAsync(iterations, measured: true, includeProjectReferences, warmup);
+    }
 
     public static void StopRootAsync(TraceSession session)
     {

@@ -5,9 +5,9 @@ using LineTrace.Rewriter.Helpers;
 
 namespace LineTrace.Rewriter;
 
-// A deep method (from a referenced project) enters through EnterDeep, and its calls into other libraries are not
-// wrapped: they count in its Self, which keeps deep runs fast.
-internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks hooks, bool deep, bool lines, HashSet<string> userAssemblies)
+// A method of a referenced project enters through EnterProjectReference, and its calls into other libraries are not
+// wrapped: they count in its Self, which keeps runs that trace project references fast.
+internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks hooks, bool projectReference, bool lines, HashSet<string> userAssemblies)
 {
     private const int HiddenLine = 0xFEEFEE;
 
@@ -36,7 +36,7 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
             AddLineHooks();
         }
 
-        if (!deep)
+        if (!projectReference)
         {
             WrapExternalCalls();
         }
@@ -218,7 +218,7 @@ internal sealed class MethodRewriter(MethodDef method, string displayName, Hooks
         // Plain inserts, not the anchor trick: a loop back to the first instruction must not re-run Enter.
         il.Insert(0, Instruction.Create(OpCodes.Ldstr, displayName));
         il.Insert(1, sourceFile is null ? Instruction.Create(OpCodes.Ldnull) : Instruction.Create(OpCodes.Ldstr, sourceFile));
-        il.Insert(2, Instruction.Create(OpCodes.Call, deep ? hooks.EnterDeep : hooks.Enter));
+        il.Insert(2, Instruction.Create(OpCodes.Call, projectReference ? hooks.EnterProjectReference : hooks.Enter));
         il.Insert(3, Instruction.Create(OpCodes.Stloc, frame));
     }
 }

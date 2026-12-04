@@ -18,10 +18,16 @@ internal static class RootWrapper
         }
 
         var count = attribute.GetProperty("Iterations")?.Argument.Value is int value ? value : 1;
-        var deep = attribute.GetProperty("Deep")?.Argument.Value is true;
+        var warmup = attribute.GetProperty("Warmup")?.Argument.Value is int warmupValue ? warmupValue : 0;
+        var includeProjectReferences = attribute.GetProperty("IncludeProjectReferences")?.Argument.Value is true;
         if (count < 1)
         {
             throw new RewriteException($"{name}: [LineTrace] Iterations must be at least 1.");
+        }
+
+        if (warmup < 0)
+        {
+            throw new RewriteException($"{name}: [LineTrace] Warmup cannot be negative.");
         }
 
         // An init-style modreq would hide the real return type, so remove modifiers first.
@@ -58,69 +64,41 @@ internal static class RootWrapper
         body.Variables.Add(session);
         body.Variables.Add(i);
 
-        var il = body.Instructions;
-        var tryStart = Instruction.Create(OpCodes.Ldc_I4_0);
-        var loop = Instruction.Create(OpCodes.Nop);
-        var condition = Instruction.Create(OpCodes.Ldloc, i);
-        var finallyStart = Instruction.Create(OpCodes.Ldloc, session);
-        var after = Instruction.Create(OpCodes.Nop);
-
-        il.Add(Instruction.Create(OpCodes.Ldc_I4, count));
-        il.Add(Instruction.Create(deep ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
-        il.Add(Instruction.Create(OpCodes.Call, startRoot));
-        il.Add(Instruction.Create(OpCodes.Stloc, session));
-        il.Add(tryStart);
-        il.Add(Instruction.Create(OpCodes.Stloc, i));
-        il.Add(Instruction.Create(OpCodes.Br, condition));
-        il.Add(loop);
-        foreach (var parameter in method.Parameters)
-        {
-            il.Add(Instruction.Create(OpCodes.Ldarg, parameter));
-        }
-
-        il.Add(Instruction.Create(OpCodes.Call, traced));
-
-        // Each iteration finishes before the next starts and before the session stops: block on the task with
-        // task.GetAwaiter().GetResult(), which rethrows the original exception rather than an AggregateException.
-        Local? task = null;
-        TypeRef? taskType = null;
+        Local? task = null, awaiter = null, valueTask = null;
+        TypeRef? taskType = null, awaiterType = null;
         if (result != Result.Void)
         {
             var scope = ScopeOf(returnType, module);
             taskType = new TypeRefUser(module, "System.Threading.Tasks", "Task", scope);
-            var awaiterType = new TypeRefUser(module, "System.Runtime.CompilerServices", "TaskAwaiter", scope);
-            var awaiter = new Local(new ValueTypeSig(awaiterType), "$awaiter");
+            awaiterType = new TypeRefUser(module, "System.Runtime.CompilerServices", "TaskAwaiter", scope);
+            awaiter = new Local(new ValueTypeSig(awaiterType), "$awaiter");
             task = new Local(result == Result.Task ? returnType : new ClassSig(taskType), "$task");
             body.Variables.Add(awaiter);
             body.Variables.Add(task);
-
             if (result == Result.ValueTask)
             {
-                var valueTask = new Local(returnType, "$valueTask");
+                valueTask = new Local(returnType, "$valueTask");
                 body.Variables.Add(valueTask);
-                il.Add(Instruction.Create(OpCodes.Stloc, valueTask));
-                il.Add(Instruction.Create(OpCodes.Ldloca, valueTask));
-                il.Add(Instruction.Create(OpCodes.Call, new MemberRefUser(module, "AsTask",
-                    MethodSig.CreateInstance(new ClassSig(taskType)), returnType.ToTypeDefOrRef())));
             }
-
-            il.Add(Instruction.Create(OpCodes.Stloc, task));
-            il.Add(Instruction.Create(OpCodes.Ldloc, task));
-            il.Add(Instruction.Create(OpCodes.Callvirt, new MemberRefUser(module, "GetAwaiter",
-                MethodSig.CreateInstance(new ValueTypeSig(awaiterType)), taskType)));
-            il.Add(Instruction.Create(OpCodes.Stloc, awaiter));
-            il.Add(Instruction.Create(OpCodes.Ldloca, awaiter));
-            il.Add(Instruction.Create(OpCodes.Call, new MemberRefUser(module, "GetResult",
-                MethodSig.CreateInstance(module.CorLibTypes.Void), awaiterType)));
         }
 
-        il.Add(Instruction.Create(OpCodes.Ldloc, i));
-        il.Add(Instruction.Create(OpCodes.Ldc_I4_1));
-        il.Add(Instruction.Create(OpCodes.Add));
-        il.Add(Instruction.Create(OpCodes.Stloc, i));
-        il.Add(condition);
+        var il = body.Instructions;
+
+        // Warm-up runs go before the session starts: every hook is a no-op without one, so they are not recorded.
+        if (warmup > 0)
+        {
+            Loop(warmup);
+        }
+
+        var finallyStart = Instruction.Create(OpCodes.Ldloc, session);
+        var after = Instruction.Create(OpCodes.Nop);
+
         il.Add(Instruction.Create(OpCodes.Ldc_I4, count));
-        il.Add(Instruction.Create(OpCodes.Blt, loop));
+        il.Add(Instruction.Create(OpCodes.Ldc_I4, warmup));
+        il.Add(Instruction.Create(includeProjectReferences ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.Add(Instruction.Create(OpCodes.Call, startRoot));
+        il.Add(Instruction.Create(OpCodes.Stloc, session));
+        var tryStart = Loop(count);
         il.Add(Instruction.Create(OpCodes.Leave, after));
         il.Add(finallyStart);
         il.Add(Instruction.Create(OpCodes.Call, stopRoot));
@@ -150,6 +128,61 @@ internal static class RootWrapper
 
         body.OptimizeBranches();
         body.OptimizeMacros();
+
+        // for ($i = 0; $i < iterations; $i++) run the original body once. Returns the loop's first instruction.
+        Instruction Loop(int iterations)
+        {
+            var start = Instruction.Create(OpCodes.Ldc_I4_0);
+            var loop = Instruction.Create(OpCodes.Nop);
+            var condition = Instruction.Create(OpCodes.Ldloc, i);
+            il.Add(start);
+            il.Add(Instruction.Create(OpCodes.Stloc, i));
+            il.Add(Instruction.Create(OpCodes.Br, condition));
+            il.Add(loop);
+            Run();
+            il.Add(Instruction.Create(OpCodes.Ldloc, i));
+            il.Add(Instruction.Create(OpCodes.Ldc_I4_1));
+            il.Add(Instruction.Create(OpCodes.Add));
+            il.Add(Instruction.Create(OpCodes.Stloc, i));
+            il.Add(condition);
+            il.Add(Instruction.Create(OpCodes.Ldc_I4, iterations));
+            il.Add(Instruction.Create(OpCodes.Blt, loop));
+            return start;
+        }
+
+        // Calls the original body. Each run finishes before the next starts and before the session stops: block on
+        // the task with task.GetAwaiter().GetResult(), which rethrows the original exception rather than an
+        // AggregateException.
+        void Run()
+        {
+            foreach (var parameter in method.Parameters)
+            {
+                il.Add(Instruction.Create(OpCodes.Ldarg, parameter));
+            }
+
+            il.Add(Instruction.Create(OpCodes.Call, traced));
+            if (result == Result.Void)
+            {
+                return;
+            }
+
+            if (result == Result.ValueTask)
+            {
+                il.Add(Instruction.Create(OpCodes.Stloc, valueTask!));
+                il.Add(Instruction.Create(OpCodes.Ldloca, valueTask!));
+                il.Add(Instruction.Create(OpCodes.Call, new MemberRefUser(module, "AsTask",
+                    MethodSig.CreateInstance(new ClassSig(taskType)), returnType.ToTypeDefOrRef())));
+            }
+
+            il.Add(Instruction.Create(OpCodes.Stloc, task!));
+            il.Add(Instruction.Create(OpCodes.Ldloc, task!));
+            il.Add(Instruction.Create(OpCodes.Callvirt, new MemberRefUser(module, "GetAwaiter",
+                MethodSig.CreateInstance(new ValueTypeSig(awaiterType)), taskType)));
+            il.Add(Instruction.Create(OpCodes.Stloc, awaiter!));
+            il.Add(Instruction.Create(OpCodes.Ldloca, awaiter!));
+            il.Add(Instruction.Create(OpCodes.Call, new MemberRefUser(module, "GetResult",
+                MethodSig.CreateInstance(module.CorLibTypes.Void), awaiterType)));
+        }
     }
 
     private static Result? Classify(TypeSig type)

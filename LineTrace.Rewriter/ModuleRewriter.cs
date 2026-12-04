@@ -5,8 +5,9 @@ using LineTrace.Rewriter.Helpers;
 
 namespace LineTrace.Rewriter;
 
-// A referenced project (deep) is entered through EnterDeep, so a session without Deep sees it as one external call.
-internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, bool deep, HashSet<string> userAssemblies)
+// A referenced project is entered through EnterProjectReference, so a session without IncludeProjectReferences sees
+// it as one external call.
+internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, bool projectReference, HashSet<string> userAssemblies)
 {
     public const string Marker = "<LineTracePatched>";
 
@@ -17,7 +18,7 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
             var isStateMachine = IsAsyncStateMachine(type);
             foreach (var method in new List<MethodDef>(type.Methods))
             {
-                if (!method.HasBody || Has(method, Code.Jmp) || IsTrivialAccessor(method) || (deep && IsSmall(method)))
+                if (!method.HasBody || Has(method, Code.Jmp) || IsTrivialAccessor(method) || (projectReference && IsSmall(method)))
                 {
                     continue;
                 }
@@ -46,8 +47,10 @@ internal sealed class ModuleRewriter(ModuleDef module, Hooks hooks, bool lines, 
         });
     }
 
-    public void Instrument(MethodDef method, string displayName) =>
-        new MethodRewriter(method, displayName, hooks, deep, lines, userAssemblies).Run();
+    public void Instrument(MethodDef method, string displayName)
+    {
+        new MethodRewriter(method, displayName, hooks, projectReference, lines, userAssemblies).Run();
+    }
 
     /// <summary>
     /// A small method without a loop: a forwarder, constructor or helper that may run millions of times. In a

@@ -5,7 +5,7 @@ namespace LineTrace.Rewriter.Emit;
 internal sealed class Hooks
 {
     public IMethod Enter { get; }
-    public IMethod EnterDeep { get; }
+    public IMethod EnterProjectReference { get; }
     public IMethod Exit { get; }
     public IMethod Unwind { get; }
     public IMethod Line { get; }
@@ -20,7 +20,7 @@ internal sealed class Hooks
     {
         IMethod Import(string name) => module.Import(hooks.FindMethod(name) ?? throw new RewriteException($"TraceHooks.{name} not found."));
         Enter = Import("Enter");
-        EnterDeep = Import("EnterDeep");
+        EnterProjectReference = Import("EnterProjectReference");
         Exit = Import("Exit");
         Unwind = Import("Unwind");
         Line = Import("Line");

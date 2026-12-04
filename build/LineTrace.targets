@@ -1,19 +1,18 @@
 <Project>
   <PropertyGroup>
     <LineTraceEnabled Condition="'$(LineTraceEnabled)' == ''">true</LineTraceEnabled>
-    <!-- Patch the solution's other projects (ProjectReference) too, so [LineTrace(Deep = true)] can trace inside them. -->
+    <!-- Also patch referenced projects, so IncludeProjectReferences can trace into them. -->
     <LineTraceProjectReferences Condition="'$(LineTraceProjectReferences)' == ''">true</LineTraceProjectReferences>
-    <!-- Referenced projects are traced per method; line hooks there make deep runs many times slower. -->
+    <!-- Trace referenced projects by line, not just by method. Much slower. -->
     <LineTraceProjectReferenceLines Condition="'$(LineTraceProjectReferenceLines)' == ''">false</LineTraceProjectReferenceLines>
-    <_LineTraceProjectOptions>deep</_LineTraceProjectOptions>
-    <_LineTraceProjectOptions Condition="'$(LineTraceProjectReferenceLines)' == 'true'">lines,deep</_LineTraceProjectOptions>
+    <_LineTraceProjectOptions>project</_LineTraceProjectOptions>
+    <_LineTraceProjectOptions Condition="'$(LineTraceProjectReferenceLines)' == 'true'">lines,project</_LineTraceProjectOptions>
     <LineTraceDotnet Condition="'$(LineTraceDotnet)' == ''">$(DOTNET_HOST_PATH)</LineTraceDotnet>
     <LineTraceDotnet Condition="'$(LineTraceDotnet)' == ''">dotnet</LineTraceDotnet>
     <LineTraceRewriter Condition="'$(LineTraceRewriter)' == ''">$(MSBuildThisFileDirectory)../tools/rewriter/LineTrace.Rewriter.dll</LineTraceRewriter>
   </PropertyGroup>
 
-  <!-- Lets LineTraceRunner write LineTrace.Artifacts next to the project whatever the working directory
-       (IDEs run from bin/<Configuration>/<TFM>, which they hide). -->
+  <!-- Store the project path so reports go next to the project, even when run from bin/. -->
   <ItemGroup Condition="'$(LineTraceEnabled)' == 'true'">
     <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
       <_Parameter1>LineTrace.ProjectDirectory</_Parameter1>
@@ -28,8 +27,7 @@
       <_LineTraceArg Include="@(LineTraceAssembly->'&quot;$(TargetDir)%(Identity).dll=lines&quot;')" Condition="'%(LineTraceAssembly.Lines)' == 'true'" />
     </ItemGroup>
 
-    <!-- Referenced projects are source the user owns; NuGet packages never come through ProjectReference.
-         Items listed in LineTraceAssembly keep their own setting (always traced). -->
+    <!-- Project references only (never NuGet packages). LineTraceAssembly items keep their own settings. -->
     <ItemGroup Condition="'$(LineTraceProjectReferences)' == 'true'">
       <_LineTraceProject Include="@(ReferencePath->'%(Filename)')" Condition="'%(ReferencePath.ReferenceSourceTarget)' == 'ProjectReference'" />
       <_LineTraceProject Remove="@(LineTraceAssembly);LineTrace" />

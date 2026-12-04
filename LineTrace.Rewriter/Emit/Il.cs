@@ -10,10 +10,10 @@ internal static class Il
         var index = il.IndexOf(anchor);
         for (var i = 1; i < hook.Length; i++)
         {
-            il.Insert(++index, hook[i]);
+            il.Insert(index + i, hook[i]);
         }
 
-        il.Insert(++index, moved);
+        il.Insert(index + hook.Length, moved);
 
         return moved;
     }

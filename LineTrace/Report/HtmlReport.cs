@@ -181,10 +181,15 @@ internal static class HtmlReport
         return reader.ReadToEnd();
     }
 
-    private static string EncodeHtml(string text) => HtmlEncoder.Default.Encode(text).Replace("{", "&#123;");
+    private static string EncodeHtml(string text)
+    {
+        return HtmlEncoder.Default.Encode(text).Replace("{", "&#123;");
+    }
 
-    private static IEnumerable<TraceNode> GetAllNodes(TraceNode node) =>
-        node.Nodes.SelectMany(child => GetAllNodes(child).Prepend(child));
+    private static IEnumerable<TraceNode> GetAllNodes(TraceNode node)
+    {
+        return node.Nodes.SelectMany(child => GetAllNodes(child).Prepend(child));
+    }
 
     private static string GetCaseName(TraceSession session)
     {
@@ -237,9 +242,15 @@ internal static class HtmlReport
         return commonIndent == int.MaxValue ? 0 : commonIndent;
     }
 
-    private static string FormatNumber(double value, string format = "0") => value.ToString(format, CultureInfo.InvariantCulture);
+    private static string FormatNumber(double value, string format = "0")
+    {
+        return value.ToString(format, CultureInfo.InvariantCulture);
+    }
 
-    private static double CalculatePercent(double value, double total) => total > 0 ? Math.Clamp(value / total * 100, 0, 100) : 0;
+    private static double CalculatePercent(double value, double total)
+    {
+        return total > 0 ? Math.Clamp(value / total * 100, 0, 100) : 0;
+    }
 
     private static string FormatCount(double value) =>
         FormatNumber(value, Math.Abs(value - Math.Round(value)) < 0.0001 ? "0" : "0.##");

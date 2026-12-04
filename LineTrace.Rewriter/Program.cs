@@ -5,30 +5,31 @@ using LineTrace.Rewriter;
 using LineTrace.Rewriter.Emit;
 using LineTrace.Rewriter.Helpers;
 
-// Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines][,deep] ...
+// Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines][,project] ...
 // Patches each assembly in place. Calls between the listed assemblies are traced as methods, not as external calls.
-//   lines  add per-line hooks
-//   deep   a referenced project: traced inside only by [LineTrace(Deep = true)] cases, else one external call
-const string Usage = "Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines][,deep] ...";
+// lines add per-line hooks
+// project a referenced project: traced inside only by [LineTrace(IncludeProjectReferences = true)] cases,
+// else one external call
+const string usage = "Usage: LineTrace.Rewriter <LineTrace.dll> <assembly.dll>[=lines][,project] ...";
 if (args.Length < 2)
 {
-    await Console.Error.WriteLineAsync(Usage);
+    await Console.Error.WriteLineAsync(usage);
     return 2;
 }
 
-var targets = new List<(string Path, bool Lines, bool Deep)>();
+var targets = new List<(string Path, bool Lines, bool ProjectReference)>();
 foreach (var arg in args.Skip(1))
 {
     // Split at the last '=' only when what follows is a list of known options, so paths may contain '='.
     var split = arg.LastIndexOf('=');
     var options = split < 0 ? Array.Empty<string>() : arg[(split + 1)..].Split(',');
-    if (split < 0 || !options.All(o => o is "lines" or "deep"))
+    if (split < 0 || !options.All(o => o is "lines" or "project"))
     {
         targets.Add((Path.GetFullPath(arg), false, false));
         continue;
     }
 
-    targets.Add((Path.GetFullPath(arg[..split]), options.Contains("lines"), options.Contains("deep")));
+    targets.Add((Path.GetFullPath(arg[..split]), options.Contains("lines"), options.Contains("project")));
 }
 
 var userAssemblies = new HashSet<string>(targets.Select(t => Path.GetFileNameWithoutExtension(t.Path)));
@@ -38,7 +39,7 @@ var hooksType = lineTrace.Find("LineTrace.Trace.TraceHooks", isReflectionName: f
 
 try
 {
-    foreach (var (path, lines, deep) in targets)
+    foreach (var (path, lines, projectReference) in targets)
     {
         // Load from memory so the file can be overwritten; the PDB is read from beside it for line numbers.
         // The resolver finds referenced types in the assembly's folder. The PDB writer needs it for enum local constants.
@@ -60,12 +61,12 @@ try
             continue;
         }
 
-        new ModuleRewriter(module, new Hooks(module, hooksType), lines, deep, userAssemblies).Run();
+        new ModuleRewriter(module, new Hooks(module, hooksType), lines, projectReference, userAssemblies).Run();
 
         // Both files were read into memory, so they can be overwritten in place.
         module.Write(path, new ModuleWriterOptions(module) { WritePdb = module.PdbState is not null, PdbFileName = pdb });
 
-        var mode = (lines, deep) switch { (true, true) => " (lines, deep)", (true, false) => " (lines)", (false, true) => " (deep)", _ => "" };
+        var mode = (lines, projectReference) switch { (true, true) => " (lines, project reference)", (true, false) => " (lines)", (false, true) => " (project reference)", _ => "" };
         Console.WriteLine($"LineTrace: patched {Path.GetFileName(path)}{mode}.");
     }
 }
